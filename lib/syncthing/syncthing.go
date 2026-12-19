@@ -36,6 +36,7 @@ import (
 	"github.com/syncthing/syncthing/lib/model"
 	"github.com/syncthing/syncthing/lib/osutil"
 	"github.com/syncthing/syncthing/lib/protocol"
+	ratspeaksvc "github.com/syncthing/syncthing/lib/ratspeak/service"
 	"github.com/syncthing/syncthing/lib/svcutil"
 	"github.com/syncthing/syncthing/lib/tlsutil"
 	"github.com/syncthing/syncthing/lib/upgrade"
@@ -299,10 +300,17 @@ func (a *App) startup() error {
 
 	// GUI
 
-	if err := a.setupGUI(m, defaultSub, diskSub, discoveryManager, connectionsService, usageReportingSvc, slogutil.ErrorRecorder, slogutil.GlobalRecorder, miscDB); err != nil {
+	apiSvc, err := a.setupGUI(m, defaultSub, diskSub, discoveryManager, connectionsService, usageReportingSvc, slogutil.ErrorRecorder, slogutil.GlobalRecorder, miscDB)
+	if err != nil {
 		slog.Error("Failed to start API", slogutil.Error(err))
 		return err
 	}
+
+	// Ratspeak mode. Added after the connection service and the API: it
+	// sets the node used by rat:// connections and the API's
+	// /rest/ratspeak/ backend (apiSvc is nil without a GUI). It does
+	// nothing while the mode is off.
+	a.mainService.Add(ratspeaksvc.New(a.cfg, apiSvc, build.Version))
 
 	myDev, _ := a.cfg.Device(a.myID)
 	slog.Info("Loaded configuration", "name", myDev.Name)
@@ -401,11 +409,12 @@ func (a *App) stopWithErr(stopReason svcutil.ExitStatus, err error) svcutil.Exit
 	return a.exitStatus
 }
 
-func (a *App) setupGUI(m model.Model, defaultSub, diskSub events.BufferedSubscription, discoverer discover.Manager, connectionsService connections.Service, urService *ur.Service, errors, systemLog slogutil.Recorder, miscDB *db.Typed) error {
+// setupGUI starts the API service. It returns nil when the GUI is disabled.
+func (a *App) setupGUI(m model.Model, defaultSub, diskSub events.BufferedSubscription, discoverer discover.Manager, connectionsService connections.Service, urService *ur.Service, errors, systemLog slogutil.Recorder, miscDB *db.Typed) (api.Service, error) {
 	guiCfg := a.cfg.GUI()
 
 	if !guiCfg.Enabled {
-		return nil
+		return nil, nil
 	}
 
 	if guiCfg.InsecureAdminAccess {
@@ -419,9 +428,9 @@ func (a *App) setupGUI(m model.Model, defaultSub, diskSub events.BufferedSubscri
 	a.mainService.Add(apiSvc)
 
 	if err := apiSvc.WaitForStart(); err != nil {
-		return err
+		return nil, err
 	}
-	return nil
+	return apiSvc, nil
 }
 
 // checkShortIDs verifies that the configuration won't result in duplicate
