@@ -1,10 +1,11 @@
 module github.com/syncthing/syncthing
 
-go 1.26.2
+go 1.27.5
 
 require (
 	buf.build/gen/go/bufbuild/protovalidate/protocolbuffers/go v1.36.12-20260825204119-511051f7f437.2
 	buf.build/go/protovalidate v1.4.1
+	git.quad4.io/reticulum/Reticulum-Go v1.6.4-0.20261215163049-0aba20e7169e
 	github.com/AudriusButkevicius/recli v0.0.7
 	github.com/alecthomas/kong v1.17.0
 	github.com/aws/aws-sdk-go-v2 v1.48.2
