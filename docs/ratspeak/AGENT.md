@@ -34,8 +34,12 @@ In a working directory, for example `~/src`:
 ```bash
 git clone -b ratspeak-sync/transport https://github.com/ChazSchmidt/syncthing
 git clone -b ratspeak-sync/derive-child-key https://github.com/ChazSchmidt/ratspeak-core
-git clone https://github.com/ratspeak/rsReticulum   # Core builds against ../rsReticulum
+for r in rsReticulum rsLXMF rsLXST lrgp-rs; do git clone https://github.com/ratspeak/$r; done
 ```
+
+Core builds against these sibling checkouts. Check each out at the revision
+pinned in `ratspeak-core/.github/workflows/ci.yml` (`RATSPEAK_RSRETICULUM_REF`,
+`RATSPEAK_RSLXMF_REF`, `RATSPEAK_RSLXST_REF`, `RATSPEAK_LRGP_REF`).
 
 Read `syncthing/docs/ratspeak/SPEC.md` and `syncthing/docs/ratspeak/RUNBOOK.md`.
 The runbook is the reference for every step below.
