@@ -24,6 +24,8 @@ type fakeRatspeakBackend struct {
 	err     error
 
 	modeCalls    []bool
+	passcodes    []string
+	pinErr       *RatspeakPINError
 	pairAddr     string
 	pairName     string
 	approveID    string
@@ -34,8 +36,12 @@ type fakeRatspeakBackend struct {
 
 func (f *fakeRatspeakBackend) Status() RatspeakStatus { return f.status }
 
-func (f *fakeRatspeakBackend) SetMode(enabled bool) error {
+func (f *fakeRatspeakBackend) SetMode(_ context.Context, enabled bool, passcode []byte) error {
 	f.modeCalls = append(f.modeCalls, enabled)
+	f.passcodes = append(f.passcodes, string(passcode))
+	if f.pinErr != nil && len(passcode) == 0 {
+		return f.pinErr
+	}
 	if f.err != nil {
 		return f.err
 	}
@@ -209,6 +215,58 @@ func TestRatspeakMode(t *testing.T) {
 	fb.err = errors.New("config locked")
 	if rec := ratspeakDo(t, s.postRatspeakMode, http.MethodPost, `{"enabled": true}`); rec.Code != http.StatusInternalServerError {
 		t.Errorf("backend error: got %d, want 500", rec.Code)
+	}
+}
+
+func TestRatspeakModePIN(t *testing.T) {
+	t.Parallel()
+
+	two := 2
+	fb := &fakeRatspeakBackend{pinErr: &RatspeakPINError{Message: "Enter this identity's PIN", TriesLeft: &two}}
+	s := &service{}
+	s.SetRatspeakBackend(fb)
+
+	rec := ratspeakDo(t, s.postRatspeakMode, http.MethodPost, `{"enabled": true}`)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("no PIN: got %d", rec.Code)
+	}
+	var body struct {
+		Error       string `json:"error"`
+		PINRequired bool   `json:"pinRequired"`
+		TriesLeft   *int   `json:"triesLeft"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatalf("body %q: %v", rec.Body, err)
+	}
+	if !body.PINRequired || body.Error != "Enter this identity's PIN" || body.TriesLeft == nil || *body.TriesLeft != 2 {
+		t.Errorf("body = %+v", body)
+	}
+
+	// The passcode reaches the backend, also with escapes; it is not
+	// passed when turning the mode off.
+	for _, tc := range []struct{ body, want string }{
+		{`{"enabled": true, "passcode": "123456"}`, "123456"},
+		{`{"enabled": true, "passcode": "12\"34"}`, `12"34`},
+		{`{"enabled": false, "passcode": "123456"}`, ""},
+		{`{"enabled": true, "passcode": null}`, ""},
+	} {
+		fb.passcodes = nil
+		rec := ratspeakDo(t, s.postRatspeakMode, http.MethodPost, tc.body)
+		if len(fb.passcodes) != 1 || fb.passcodes[0] != tc.want {
+			t.Errorf("%s: passcodes %q (status %d)", tc.body, fb.passcodes, rec.Code)
+		}
+	}
+
+	long := `{"enabled": true, "passcode": "` + strings.Repeat("1", maxRatspeakPasscodeLen+1) + `"}`
+	fb.passcodes = nil
+	if rec := ratspeakDo(t, s.postRatspeakMode, http.MethodPost, long); rec.Code != http.StatusBadRequest || len(fb.passcodes) != 0 {
+		t.Errorf("long passcode: got %d", rec.Code)
+	}
+	if rec := ratspeakDo(t, s.postRatspeakMode, http.MethodPost, `{"enabled": true, "passcode": 1234}`); rec.Code != http.StatusBadRequest {
+		t.Errorf("numeric passcode: got %d", rec.Code)
+	}
+	if !errors.Is(fb.pinErr, ErrRatspeakBadRequest) {
+		t.Error("PIN error is not a bad request")
 	}
 }
 

@@ -10,6 +10,7 @@
 package coreclient
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/binary"
@@ -18,8 +19,12 @@ import (
 	"fmt"
 	"math"
 	"net"
+	"strconv"
 	"sync"
 	"time"
+	"unicode/utf8"
+
+	"github.com/syncthing/syncthing/lib/ratspeak"
 )
 
 // Client is the part of Core that Syncthing uses.
@@ -41,7 +46,17 @@ type InboundMessage struct {
 
 // ErrUnsupported is returned when Core does not know a command
 // (error code unknown_command), e.g. derive_child_identity on an older Core.
-var ErrUnsupported = errors.New("coreclient: command not supported by this Ratspeak Core")
+// errors.Is also matches it against ratspeak.ErrUnsupported, so a Conn can
+// be used as a ratspeak.ChildDeriver.
+var ErrUnsupported error = unsupportedError{}
+
+type unsupportedError struct{}
+
+func (unsupportedError) Error() string {
+	return "coreclient: command not supported by this Ratspeak Core"
+}
+
+func (unsupportedError) Is(target error) bool { return target == ratspeak.ErrUnsupported }
 
 // ErrClosed is returned once the connection to Core is closed.
 var ErrClosed = errors.New("coreclient: connection closed")
@@ -57,8 +72,18 @@ const (
 	cmdActiveIdentity  = "api_identity"
 	cmdSendMessage     = "send_lxmf_message"
 	cmdDeriveChild     = "derive_child_identity"
+	cmdSearchMessages  = "api_search_messages"
 	eventLxmfMessage   = "lxmf_message"
 	codeUnknownCommand = "unknown_command"
+)
+
+// Error codes Core uses for identity authorization.
+const (
+	// CodeUnauthorized: the identity's PIN is missing or wrong. A wrong PIN
+	// may carry TriesLeft.
+	CodeUnauthorized = "unauthorized"
+	// CodeIdentityErased: too many wrong PINs; Core erased the identity.
+	CodeIdentityErased = "identity_erased"
 )
 
 type Version struct {
@@ -83,9 +108,10 @@ func (e *RemoteError) Error() string {
 	return fmt.Sprintf("ratspeak core: %s: %s", e.Code, e.Message)
 }
 
-// Is makes errors.Is(err, ErrUnsupported) true for unknown_command.
+// Is makes errors.Is(err, ErrUnsupported) (and ratspeak.ErrUnsupported)
+// true for unknown_command.
 func (e *RemoteError) Is(target error) bool {
-	return target == ErrUnsupported && e.Code == codeUnknownCommand
+	return (target == ErrUnsupported || target == ratspeak.ErrUnsupported) && e.Code == codeUnknownCommand
 }
 
 // Welcome is the host's answer to hello.
@@ -306,6 +332,8 @@ func (c *Conn) readLoop() {
 				return
 			}
 			c.handle(&m)
+			// handle keeps copies only; replies may carry key material.
+			clear(body)
 		case KindBinary:
 			id := binary.BigEndian.Uint64(body)
 			c.deliver(id, reply{binary: append([]byte(nil), body[8:]...)})
@@ -398,6 +426,43 @@ func (c *Conn) call(ctx context.Context, name string, args any) (reply, error) {
 	if args == nil {
 		args = struct{}{}
 	}
+	return c.roundTrip(ctx, func(id, igen uint64) error {
+		return c.write(map[string]any{"type": "call", "id": id, "name": name, "payload": args, "igen": igen})
+	})
+}
+
+// callSecret is call for arguments that hold a secret. args must be a JSON
+// object. The frame is built here rather than by encoding/json, so the
+// secret is copied only into this buffer, which is cleared once written.
+func (c *Conn) callSecret(ctx context.Context, name string, args []byte) (reply, error) {
+	return c.roundTrip(ctx, func(id, igen uint64) error {
+		frame := make([]byte, 0, len(args)+len(name)+96)
+		frame = append(frame, 0, 0, 0, 0, KindMessage)
+		frame = append(frame, `{"type":"call","id":`...)
+		frame = strconv.AppendUint(frame, id, 10)
+		frame = append(frame, `,"name":`...)
+		frame = appendJSONString(frame, []byte(name))
+		frame = append(frame, `,"payload":`...)
+		frame = append(frame, args...)
+		frame = append(frame, `,"igen":`...)
+		frame = strconv.AppendUint(frame, igen, 10)
+		frame = append(frame, '}')
+		defer clear(frame)
+		n := len(frame) - 4
+		if n > MaxFrameLen {
+			return fmt.Errorf("coreclient: frame of %d bytes exceeds the limit", n)
+		}
+		binary.BigEndian.PutUint32(frame, uint32(n))
+		c.wmu.Lock()
+		defer c.wmu.Unlock()
+		_, err := c.nc.Write(frame)
+		return err
+	})
+}
+
+// roundTrip registers a call ID, sends the call with send and waits for the
+// reply.
+func (c *Conn) roundTrip(ctx context.Context, send func(id, igen uint64) error) (reply, error) {
 	ch := make(chan reply, 1)
 	c.mu.Lock()
 	if c.err != nil {
@@ -411,8 +476,7 @@ func (c *Conn) call(ctx context.Context, name string, args any) (reply, error) {
 	c.pending[id] = ch
 	c.mu.Unlock()
 
-	msg := map[string]any{"type": "call", "id": id, "name": name, "payload": args, "igen": igen}
-	if err := c.write(msg); err != nil {
+	if err := send(id, igen); err != nil {
 		c.mu.Lock()
 		delete(c.pending, id)
 		c.mu.Unlock()
@@ -455,17 +519,35 @@ type activeIdentity struct {
 	IsHardware      bool    `json:"is_hardware"`
 }
 
+// Identity is the active identity as api_identity reports it.
+type Identity struct {
+	LXMFAddress string // 32 hex characters
+	DisplayName string
+	// Hardware is true when the private key stays on a security key. No
+	// child identity can be derived from it.
+	Hardware bool
+}
+
+// Identity returns the active identity.
+func (c *Conn) Identity(ctx context.Context) (Identity, error) {
+	var id activeIdentity
+	if err := c.Call(ctx, cmdActiveIdentity, struct{}{}, &id); err != nil {
+		return Identity{}, err
+	}
+	if !id.Exists || id.LxmfDestination == nil || *id.LxmfDestination == "" {
+		return Identity{}, errors.New("coreclient: Ratspeak Core has no active identity")
+	}
+	return Identity{LXMFAddress: *id.LxmfDestination, DisplayName: id.DisplayName, Hardware: id.IsHardware}, nil
+}
+
 // ActiveIdentity returns the active identity's LXMF delivery address
 // (32 hex characters) and display name.
 func (c *Conn) ActiveIdentity(ctx context.Context) (string, string, error) {
-	var id activeIdentity
-	if err := c.Call(ctx, cmdActiveIdentity, struct{}{}, &id); err != nil {
+	id, err := c.Identity(ctx)
+	if err != nil {
 		return "", "", err
 	}
-	if !id.Exists || id.LxmfDestination == nil || *id.LxmfDestination == "" {
-		return "", "", errors.New("coreclient: Ratspeak Core has no active identity")
-	}
-	return *id.LxmfDestination, id.DisplayName, nil
+	return id.LXMFAddress, id.DisplayName, nil
 }
 
 // sendLxmfArgs is inputs/SendLxmfArgs; it goes under the "args" key.
@@ -501,34 +583,135 @@ func (c *Conn) SendMessage(ctx context.Context, to, text string, payload []byte)
 
 // childIdentity is the derive_child_identity reply.
 type childIdentity struct {
-	Label            string `json:"label"`
-	PrivateKeyBase64 string `json:"private_key_base64"`
-	IdentityHash     string `json:"identity_hash"`
+	Label            string    `json:"label"`
+	PrivateKeyBase64 rawSecret `json:"private_key_base64"`
+	IdentityHash     string    `json:"identity_hash"`
 }
 
-// DeriveChildIdentity asks Core for the child identity under label and
-// returns its 64-byte Reticulum private key (X25519 || Ed25519 seed). It
-// returns ErrUnsupported when Core predates derive_child_identity.
+// rawSecret holds a JSON string without escapes (such as base64) as bytes,
+// so that it can be cleared after use.
+type rawSecret []byte
+
+func (s *rawSecret) UnmarshalJSON(b []byte) error {
+	if len(b) < 2 || b[0] != '"' || b[len(b)-1] != '"' || bytes.IndexByte(b, '\\') >= 0 {
+		return errors.New("expected a plain JSON string")
+	}
+	*s = append((*s)[:0], b[1:len(b)-1]...)
+	return nil
+}
+
+// DeriveChildIdentity asks Core for the child identity under label without
+// a PIN or confirmation. Current Core versions refuse that; use
+// DeriveChildIdentityWithAuth. It returns ErrUnsupported when Core predates
+// derive_child_identity.
 func (c *Conn) DeriveChildIdentity(ctx context.Context, label string) ([]byte, error) {
-	var out childIdentity
-	if err := c.Call(ctx, cmdDeriveChild, map[string]string{"label": label}, &out); err != nil {
+	return c.DeriveChildIdentityWithAuth(ctx, label, nil, false)
+}
+
+// DeriveChildIdentityWithAuth asks Core for the child identity under label
+// and returns its 64-byte Reticulum private key (X25519 || Ed25519 seed).
+//
+// Like Core's key exports it needs the identity's passcode (PIN) when the
+// identity has one, otherwise confirmed set to true. A missing or wrong PIN
+// gives a *RemoteError with Code CodeUnauthorized (TriesLeft is set once few
+// tries are left); after too many wrong PINs in a row Core erases the
+// identity (CodeIdentityErased). Never retry a PIN without asking the user.
+//
+// The passcode is not kept or logged. This function clears its own copies;
+// the caller clears passcode. It returns ErrUnsupported when Core predates
+// derive_child_identity.
+func (c *Conn) DeriveChildIdentityWithAuth(ctx context.Context, label string, passcode []byte, confirmed bool) ([]byte, error) {
+	args := make([]byte, 0, len(label)+2*len(passcode)+48)
+	args = append(args, `{"label":`...)
+	args = appendJSONString(args, []byte(label))
+	if len(passcode) > 0 {
+		args = append(args, `,"passcode":`...)
+		args = appendJSONString(args, passcode)
+	}
+	if confirmed {
+		args = append(args, `,"confirmed":true`...)
+	}
+	args = append(args, '}')
+	r, err := c.callSecret(ctx, cmdDeriveChild, args)
+	clear(args)
+	if err != nil {
 		if errors.Is(err, ErrUnsupported) {
 			return nil, ErrUnsupported
 		}
 		return nil, err
 	}
-	key, err := base64.StdEncoding.DecodeString(out.PrivateKeyBase64)
-	if err != nil {
-		key, err = base64.RawStdEncoding.DecodeString(out.PrivateKeyBase64)
+	defer clear(r.result)
+	var out childIdentity
+	defer func() { clear(out.PrivateKeyBase64) }()
+	if r.binary != nil {
+		clear(r.binary)
+		return nil, errors.New("coreclient: derive_child_identity: unexpected binary reply")
 	}
-	if err != nil {
-		return nil, fmt.Errorf("coreclient: derive_child_identity: bad key: %w", err)
+	if err := json.Unmarshal(r.result, &out); err != nil {
+		return nil, fmt.Errorf("coreclient: derive_child_identity: decode reply: %w", err)
 	}
-	if len(key) != 64 {
+	enc := bytes.TrimRight(out.PrivateKeyBase64, "=")
+	key := make([]byte, base64.RawStdEncoding.DecodedLen(len(enc)))
+	n, err := base64.RawStdEncoding.Decode(key, enc)
+	if err != nil || n != 64 {
 		clear(key)
-		return nil, fmt.Errorf("coreclient: derive_child_identity: key is %d bytes, want 64", len(key))
+		if err != nil {
+			return nil, fmt.Errorf("coreclient: derive_child_identity: bad key: %w", err)
+		}
+		return nil, fmt.Errorf("coreclient: derive_child_identity: key is %d bytes, want 64", n)
 	}
-	return key, nil
+	return key[:n], nil
+}
+
+// appendJSONString appends s to dst as a JSON string. Invalid UTF-8 becomes
+// U+FFFD, as encoding/json does.
+func appendJSONString(dst, s []byte) []byte {
+	const hexDigits = "0123456789abcdef"
+	dst = append(dst, '"')
+	for i := 0; i < len(s); {
+		b := s[i]
+		if b < utf8.RuneSelf {
+			switch {
+			case b == '"' || b == '\\':
+				dst = append(dst, '\\', b)
+			case b < 0x20:
+				dst = append(dst, '\\', 'u', '0', '0', hexDigits[b>>4], hexDigits[b&0xf])
+			default:
+				dst = append(dst, b)
+			}
+			i++
+			continue
+		}
+		r, size := utf8.DecodeRune(s[i:])
+		if r == utf8.RuneError && size == 1 {
+			dst = append(dst, `\ufffd`...)
+		} else {
+			dst = append(dst, s[i:i+size]...)
+		}
+		i += size
+	}
+	return append(dst, '"')
+}
+
+// RecentPayloadMessages returns recent inbound messages to the active
+// identity whose text ends in a payload line (see EncodeContent), newest
+// first. It uses Core's message search, which returns at most 50 matches.
+// It returns ErrUnsupported when Core has no message search.
+func (c *Conn) RecentPayloadMessages(ctx context.Context) ([]InboundMessage, error) {
+	var raw []json.RawMessage
+	if err := c.Call(ctx, cmdSearchMessages, map[string]string{"q": PayloadPrefix}, &raw); err != nil {
+		if errors.Is(err, ErrUnsupported) {
+			return nil, ErrUnsupported
+		}
+		return nil, err
+	}
+	out := make([]InboundMessage, 0, len(raw))
+	for _, r := range raw {
+		if m, ok := parseInbound(r); ok && m.Payload != nil {
+			out = append(out, m)
+		}
+	}
+	return out, nil
 }
 
 // inboundEvent is outputs/InboundMessage, the lxmf_message event payload.

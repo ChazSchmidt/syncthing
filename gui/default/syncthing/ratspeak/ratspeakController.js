@@ -28,6 +28,9 @@ angular.module('syncthing.core')
             enabled: false,     // checkbox model, follows status.enabled
             modeBusy: false,
             modeError: '',
+            // One-time PIN entry. The PIN is sent once and cleared from
+            // the form right away; it is never stored.
+            pin: { needed: false, value: '', error: '', triesLeft: null },
             showAdvanced: false,
             add: { address: '', name: '' },
             addBusy: false,
@@ -44,6 +47,9 @@ angular.module('syncthing.core')
             if (response && typeof response.data === 'string' && response.data.trim() !== '') {
                 return response.data.trim();
             }
+            if (response && response.data && typeof response.data.error === 'string' && response.data.error !== '') {
+                return response.data.error;
+            }
             if (response && response.status) {
                 return 'HTTP ' + response.status;
             }
@@ -58,6 +64,12 @@ angular.module('syncthing.core')
                 rs.status = response.data || {};
                 if (!rs.modeBusy) {
                     rs.enabled = !!rs.status.enabled;
+                }
+                // Mode is on but waiting for the PIN (for example after a
+                // restart with the mode already on).
+                if (rs.status.pinRequired && !rs.modeBusy) {
+                    rs.pin.needed = true;
+                    rs.pin.triesLeft = typeof rs.status.triesLeft === 'number' ? rs.status.triesLeft : null;
                 }
             }, function (response) {
                 rs.loaded = true;
@@ -116,8 +128,13 @@ angular.module('syncthing.core')
             poll(gen);
         }
 
+        function resetPIN() {
+            rs.pin = { needed: false, value: '', error: '', triesLeft: null };
+        }
+
         function stop() {
             open = false;
+            rs.pin.value = '';
             gen++;
             $timeout.cancel(timer);
             timer = null;
@@ -146,19 +163,53 @@ angular.module('syncthing.core')
             return 'qr/?text=' + encodeURIComponent(text || '');
         };
 
-        $scope.ratspeakSetMode = function () {
-            var want = rs.enabled;
+        function setMode(want, pin) {
+            var body = { enabled: want };
+            if (want && pin) {
+                body.passcode = pin;
+            }
             rs.modeBusy = true;
             rs.modeError = '';
-            $http.post(urlbase + '/ratspeak/mode', { enabled: want }).then(function (response) {
+            $http.post(urlbase + '/ratspeak/mode', body).then(function (response) {
                 rs.status = response.data || rs.status;
                 rs.enabled = !!rs.status.enabled;
+                resetPIN();
             }, function (response) {
-                rs.modeError = errorText(response);
+                var d = response && response.data;
+                if (want && d && typeof d === 'object' && d.pinRequired) {
+                    // Core needs the identity's PIN, or refused the one given.
+                    rs.pin.needed = true;
+                    rs.pin.error = d.wrongPIN ? (d.error || '') : '';
+                    rs.pin.triesLeft = typeof d.triesLeft === 'number' ? d.triesLeft : null;
+                } else {
+                    rs.modeError = errorText(response);
+                }
                 rs.enabled = !!rs.status.enabled;
             })['finally'](function () {
+                delete body.passcode;
                 rs.modeBusy = false;
             });
+        }
+
+        $scope.ratspeakSetMode = function () {
+            if (!rs.enabled) {
+                resetPIN();
+            }
+            setMode(rs.enabled, '');
+        };
+
+        $scope.ratspeakSubmitPIN = function () {
+            var pin = rs.pin.value;
+            rs.pin.value = '';
+            if (!pin) {
+                return;
+            }
+            setMode(true, pin);
+        };
+
+        $scope.ratspeakCancelPIN = function () {
+            resetPIN();
+            rs.enabled = !!rs.status.enabled;
         };
 
         $scope.ratspeakAddDevice = function (form) {

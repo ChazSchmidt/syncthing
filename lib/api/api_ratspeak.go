@@ -7,6 +7,7 @@
 package api
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -22,6 +23,12 @@ import (
 const (
 	RatspeakIdentityDerived  = "derived"  // child identity derived by Core
 	RatspeakIdentityFallback = "fallback" // random identity stored in the config dir
+)
+
+// Signature check values reported in RatspeakStatus.SignatureCheck.
+const (
+	RatspeakSignatureReported    = "reported"     // Core reports signature validity
+	RatspeakSignatureNotReported = "not_reported" // Core does not; requests are unverified
 )
 
 // Request directions reported in RatspeakRequest.Direction.
@@ -47,8 +54,32 @@ type RatspeakStatus struct {
 	DisplayName             string `json:"displayName,omitempty"`
 	SyncAddress             string `json:"syncAddress"`
 	IdentitySource          string `json:"identitySource"` // RatspeakIdentityDerived, RatspeakIdentityFallback or ""
-	Error                   string `json:"error,omitempty"`
+	SignatureCheck          string `json:"signatureCheck,omitempty"`
+	// PINRequired is set when mode is on but the sync identity could not
+	// be derived because Core needs the identity's PIN. Send it once with
+	// POST /rest/ratspeak/mode.
+	PINRequired bool   `json:"pinRequired,omitempty"`
+	TriesLeft   *int   `json:"triesLeft,omitempty"`
+	Error       string `json:"error,omitempty"`
 }
+
+// RatspeakPINError is returned by SetMode when Core needs the identity's
+// PIN to derive the sync identity, or refused the PIN given. The API sends
+// it as a 400 with a JSON body.
+type RatspeakPINError struct {
+	Message string `json:"error"`
+	// Wrong is true when a PIN was given and Core refused it.
+	Wrong bool `json:"wrongPIN,omitempty"`
+	// TriesLeft is set when Core reports how many wrong PINs remain
+	// before it erases the identity.
+	TriesLeft   *int `json:"triesLeft,omitempty"`
+	PINRequired bool `json:"pinRequired"` // always true; lets clients tell this error apart
+}
+
+func (e *RatspeakPINError) Error() string { return e.Message }
+
+// Is makes errors.Is(err, ErrRatspeakBadRequest) true.
+func (e *RatspeakPINError) Is(target error) bool { return target == ErrRatspeakBadRequest }
 
 // RatspeakRequest is a pending pairing request, in either direction.
 // Times are RFC 3339 strings; empty when unknown.
@@ -80,7 +111,10 @@ type RatspeakPairedDevice struct {
 // its types to the ones above.
 type RatspeakBackend interface {
 	Status() RatspeakStatus
-	SetMode(enabled bool) error
+	// SetMode turns Ratspeak mode on or off. passcode is the identity's
+	// PIN, or empty. It is used for one derivation and never stored; the
+	// caller clears it after the call.
+	SetMode(ctx context.Context, enabled bool, passcode []byte) error
 	RequestPair(ctx context.Context, peerAddress, peerName string) (RatspeakRequest, error)
 	Pending() []RatspeakRequest
 	Approve(ctx context.Context, reqID, code string) error
@@ -117,6 +151,7 @@ const (
 	maxRatspeakRequestSize = 16 << 10
 	maxRatspeakNameRunes   = 64
 	maxRatspeakIDLen       = 128
+	maxRatspeakPasscodeLen = 1024
 )
 
 var (
@@ -139,8 +174,10 @@ func (s *service) postRatspeakMode(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		Enabled *bool `json:"enabled"`
+		Enabled  *bool          `json:"enabled"`
+		Passcode ratspeakSecret `json:"passcode"`
 	}
+	defer func() { clear(req.Passcode) }()
 	if !decodeRatspeakRequest(w, r, &req) {
 		return
 	}
@@ -148,11 +185,50 @@ func (s *service) postRatspeakMode(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "missing field: enabled", http.StatusBadRequest)
 		return
 	}
-	if err := b.SetMode(*req.Enabled); err != nil {
+	if len(req.Passcode) > maxRatspeakPasscodeLen {
+		http.Error(w, "passcode too long", http.StatusBadRequest)
+		return
+	}
+	var passcode []byte
+	if *req.Enabled {
+		passcode = req.Passcode
+	}
+	if err := b.SetMode(r.Context(), *req.Enabled, passcode); err != nil {
+		var pinErr *RatspeakPINError
+		if errors.As(err, &pinErr) {
+			pe := *pinErr
+			pe.PINRequired = true
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadRequest)
+			_ = json.NewEncoder(w).Encode(pe)
+			return
+		}
 		ratspeakError(w, err)
 		return
 	}
 	sendJSON(w, b.Status())
+}
+
+// ratspeakSecret is a JSON string kept as bytes so that it can be cleared
+// after use. Strings with escapes pass through a Go string, which cannot be
+// cleared; a PIN rarely has any.
+type ratspeakSecret []byte
+
+func (p *ratspeakSecret) UnmarshalJSON(b []byte) error {
+	if bytes.Equal(b, []byte("null")) {
+		*p = nil
+		return nil
+	}
+	if len(b) >= 2 && b[0] == '"' && b[len(b)-1] == '"' && bytes.IndexByte(b, '\\') < 0 {
+		*p = append((*p)[:0], b[1:len(b)-1]...)
+		return nil
+	}
+	var s string
+	if err := json.Unmarshal(b, &s); err != nil {
+		return err
+	}
+	*p = []byte(s)
+	return nil
 }
 
 func (s *service) postRatspeakPair(w http.ResponseWriter, r *http.Request) {

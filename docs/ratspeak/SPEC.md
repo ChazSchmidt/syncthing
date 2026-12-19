@@ -62,8 +62,11 @@ Syncthing fork                                Ratspeak Core (ratspeakd)
   identity** used only for Syncthing traffic. Only the sync identity announces.
 - The sync identity is derived by Core from the primary identity
   (`derive_child_identity`, below), so nothing extra needs backing up. If Core
-  lacks the command, Syncthing creates a random identity in its config
-  directory.
+  lacks the command, or the primary identity is a hardware identity, Syncthing
+  creates a random identity in its config directory.
+- The key is stored as `ratspeak-sync.identity` (mode 0600) in the config
+  directory, next to `ratspeak-sync.identity.source` for a derived key. Once
+  the file exists it is used as is, so the sync address does not change.
 - The Syncthing device ID is untouched. The link between a device ID and its
   sync address is exchanged in signed messages during pairing.
 - The sync destination (app `ratspeak`, aspects `sync`, `syncthing`) announces
@@ -79,6 +82,11 @@ Additive command for Core's 1.x API, intended for upstream.
   has one, otherwise `confirmed: true`. Syncthing asks for the passcode once,
   when Ratspeak mode is turned on, and stores the derived key; it never stores
   the passcode.
+- Turning the mode on is the confirmation, so Syncthing always sends
+  `confirmed: true`, plus the passcode when the user gave one. A missing or
+  wrong passcode returns `unauthorized` (with `tries_left` when few remain);
+  Syncthing passes this to the GUI and never retries on its own, since Core
+  erases the identity after ten wrong passcodes in a row.
 - Label: 1–128 bytes of printable ASCII. Syncthing uses
   `syncthing/<device-id>`.
 - `child = HKDF-SHA256(ikm = active identity's 64-byte private key,
@@ -111,17 +119,38 @@ Rules: accept pairing messages only with a valid sender signature (if Core does
 not report signature validity, show a warning). Requests expire after 24 hours,
 codes are single use, and three wrong codes cancel a request.
 
+Core only delivers `lxmf_message` events that arrive after a client
+subscribes. So that requests sent while Syncthing was stopped are not lost,
+Syncthing reads recent pairing messages with `api_search_messages` after it
+subscribes. A request keeps the expiry of its original message, and a request
+that was approved, denied or cancelled is not added again.
+
 ### Ratspeak mode
 
 Turning it on sets `globalAnnounceEnabled`, `localAnnounceEnabled`,
 `relaysEnabled` and `natEnabled` to false and adds `rat://local` to the listen
 addresses. Turning it off restores the previous values.
 
+Turning it on first sets up the sync identity. If Core needs the identity's
+PIN, the mode stays off and the Ratspeak page shows a one-time PIN field.
+If the mode is already on at startup (for example set by `install.sh`) and
+the PIN is needed, the status reports `pinRequired` and the page shows the
+same field.
+
+While the mode is on, Syncthing starts in this order: Core connection, sync
+identity, Reticulum node, `rat://` connections, pairing. Turning it off stops
+them in reverse order. When the Core connection drops, pairing restarts on a
+new connection; the node keeps running.
+
 ### REST and GUI
 
 REST under `/rest/ratspeak/`, using Syncthing's API auth: `GET status`,
 `POST mode`, `POST pair`, `GET pending`, `POST approve`, `POST deny`,
 `GET paired`.
+
+`POST mode` takes `{"enabled": bool, "passcode"?: string}`. When Core needs
+the PIN or refuses it, the reply is a 400 with
+`{"error", "pinRequired": true, "wrongPIN"?, "triesLeft"?}`.
 
 The Ratspeak page shows Core and shared-instance status, the device's primary
 address with a QR code, an Add device form, pending requests with a code field,
@@ -166,6 +195,10 @@ type InboundMessage struct {
     SignatureValid   *bool // nil if Core does not report it
     Received         time.Time
 }
+// *Conn also has:
+//   Identity(ctx) (Identity, error) // address, display name, hardware flag
+//   DeriveChildIdentityWithAuth(ctx, label string, passcode []byte, confirmed bool) ([]byte, error)
+//   RecentPayloadMessages(ctx) ([]InboundMessage, error) // startup catch-up
 
 // lib/ratspeak/pairing
 type Service interface {
@@ -176,6 +209,9 @@ type Service interface {
     Deny(reqID string) error
     Paired() []PairedDevice
 }
+
+// lib/ratspeak/service: the supervisor service and the API backend.
+func New(cfg config.Wrapper, apiSvc BackendSetter, appVersion string) *Service
 ```
 
 ## Install
@@ -216,4 +252,6 @@ announces show that a sync destination exists.
   Reticulum-Go compatibility.
 - Whether `send_lxmf_message` supports custom fields and whether
   `lxmf_message` events report signature validity.
+- Startup catch-up relies on `api_search_messages`, which returns at most 50
+  matches and only messages still in Core's history.
 - Throughput through a public transport node.

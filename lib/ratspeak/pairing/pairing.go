@@ -171,6 +171,10 @@ type stateFile struct {
 	Version  int              `json:"version"`
 	Requests []*requestRecord `json:"requests"`
 	Paired   []*pairedRecord  `json:"paired"`
+	// Seen maps the IDs of incoming requests to when they may be
+	// forgotten, so that a request that was approved, denied or cancelled
+	// is not added again from Core's message history.
+	Seen map[string]time.Time `json:"seen,omitempty"`
 }
 
 // Svc implements Service.
@@ -180,6 +184,7 @@ type Svc struct {
 	mu          sync.Mutex
 	requests    map[string]*requestRecord
 	paired      []*pairedRecord
+	seen        map[string]time.Time
 	primary     string
 	primaryName string
 	reachable   bool
@@ -211,7 +216,7 @@ func New(cfg Config) (*Svc, error) {
 	if cfg.Logf == nil {
 		cfg.Logf = log.Printf
 	}
-	s := &Svc{cfg: cfg, requests: make(map[string]*requestRecord), sigCheck: SignatureUnknown}
+	s := &Svc{cfg: cfg, requests: make(map[string]*requestRecord), seen: make(map[string]time.Time), sigCheck: SignatureUnknown}
 	if err := s.load(); err != nil {
 		return nil, err
 	}
@@ -453,7 +458,34 @@ func (s *Svc) Deny(reqID string) error {
 	return nil
 }
 
+// CatchUp handles pairing messages that arrived while the service was not
+// subscribed, for example from Core's message history at startup. Messages
+// older than RequestTTL are skipped, a request keeps its original expiry,
+// and a request seen before is not added again. Call it after Start so that
+// nothing falls between the history and the subscription.
+func (s *Svc) CatchUp(ctx context.Context, msgs []coreclient.InboundMessage) {
+	msgs = append([]coreclient.InboundMessage(nil), msgs...)
+	sort.SliceStable(msgs, func(i, j int) bool { return msgs[i].Received.Before(msgs[j].Received) })
+	now := s.cfg.Now()
+	for _, m := range msgs {
+		if m.Received.IsZero() || !now.Before(m.Received.Add(RequestTTL)) {
+			continue
+		}
+		created := m.Received
+		if created.After(now) {
+			created = now
+		}
+		s.handleAt(ctx, m, created)
+	}
+}
+
 func (s *Svc) handle(ctx context.Context, m coreclient.InboundMessage) {
+	s.handleAt(ctx, m, s.cfg.Now())
+}
+
+// handleAt handles one message; created is the time a new request counts
+// from.
+func (s *Svc) handleAt(ctx context.Context, m coreclient.InboundMessage, created time.Time) {
 	if m.Payload == nil {
 		return
 	}
@@ -496,22 +528,24 @@ func (s *Svc) handle(ctx context.Context, m coreclient.InboundMessage) {
 
 	switch w.Type {
 	case typeRequest:
-		s.handleRequest(from, w, unverified)
+		s.handleRequest(from, w, unverified, created)
 	case typeAck:
 		s.handleAck(ctx, from, w, unverified)
 	}
 }
 
-func (s *Svc) handleRequest(from string, w wire, unverified bool) {
+func (s *Svc) handleRequest(from string, w wire, unverified bool, created time.Time) {
 	code := normalizeCode(w.Code)
 	if code == "" {
 		return
 	}
-	now := s.cfg.Now()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.pruneLocked()
 	if _, dup := s.requests[w.ReqID]; dup {
+		return
+	}
+	if _, done := s.seen[w.ReqID]; done {
 		return
 	}
 	incoming := 0
@@ -531,13 +565,16 @@ func (s *Svc) handleRequest(from string, w wire, unverified bool) {
 			PeerAddress:         from,
 			PeerName:            cleanName(w.DeviceName),
 			PeerDeviceID:        w.DeviceID,
-			Created:             now,
-			Expires:             now.Add(RequestTTL),
+			Created:             created,
+			Expires:             created.Add(RequestTTL),
 			SignatureUnverified: unverified,
 		},
 		Code:         code,
 		PeerSyncAddr: strings.ToLower(w.SyncAddr),
 	}
+	// Kept for twice the TTL so that clock skew between the sender's
+	// message time and ours cannot bring a request back from history.
+	s.seen[w.ReqID] = created.Add(2 * RequestTTL)
 	s.saveLocked()
 }
 
@@ -607,6 +644,12 @@ func (s *Svc) pruneLocked() {
 			changed = true
 		}
 	}
+	for id, until := range s.seen {
+		if !now.Before(until) {
+			delete(s.seen, id)
+			changed = true
+		}
+	}
 	if changed {
 		s.saveLocked()
 	}
@@ -642,12 +685,22 @@ func (s *Svc) load() error {
 			s.paired = append(s.paired, p)
 		}
 	}
+	for id, until := range st.Seen {
+		s.seen[id] = until
+	}
+	// State written before Seen existed: pending incoming requests count
+	// as seen.
+	for id, r := range s.requests {
+		if _, ok := s.seen[id]; !ok && r.Direction == Incoming {
+			s.seen[id] = r.Created.Add(2 * RequestTTL)
+		}
+	}
 	return nil
 }
 
 // saveLocked writes the state atomically. Errors are kept in LastError.
 func (s *Svc) saveLocked() {
-	st := stateFile{Version: 1, Paired: s.paired}
+	st := stateFile{Version: 1, Paired: s.paired, Seen: s.seen}
 	for _, r := range s.requests {
 		st.Requests = append(st.Requests, r)
 	}

@@ -490,3 +490,77 @@ func TestPersistence(t *testing.T) {
 		t.Fatal("paired state not persisted")
 	}
 }
+
+func TestCatchUp(t *testing.T) {
+	_, clk, a, b := setup(t)
+	ctx := context.Background()
+
+	// Three requests from A that B missed: one too old, one recent, and
+	// one that B already denied.
+	reqOld, _ := a.svc.RequestPair(ctx, addrB, "desktop")
+	old := a.client.lastSent(t)
+	old.Received = clk.now()
+	clk.add(RequestTTL)
+
+	reqNew, _ := a.svc.RequestPair(ctx, addrB, "desktop")
+	recent := a.client.lastSent(t)
+	recent.Received = clk.now().Add(-time.Hour)
+
+	reqDenied, _ := a.svc.RequestPair(ctx, addrB, "desktop")
+	drain(b.svc, b.client) // B sees all three live (the old one has a fresh clock here)
+	denied := a.client.lastSent(t)
+	denied.Received = clk.now()
+	if err := b.svc.Deny(reqDenied.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.svc.Deny(reqOld.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.svc.Deny(reqNew.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	// A fresh B without the denied state in memory: the seen set comes
+	// from disk.
+	b2, err := New(Config{
+		Client: b.client, DeviceID: devB, SyncAddress: syncB, ConfigDir: b.dir, Now: clk.now, Logf: t.Logf,
+		AddDevice: func(string, string, string) error { return nil },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := b2.Refresh(ctx); err != nil {
+		t.Fatal(err)
+	}
+	b2.CatchUp(ctx, []coreclient.InboundMessage{denied, old, recent})
+	if p := b2.Pending(); len(p) != 0 {
+		t.Fatalf("denied requests came back: %+v", p)
+	}
+
+	// A B that never saw the recent request picks it up with its
+	// original expiry; the old one stays out.
+	dir := t.TempDir()
+	b3, err := New(Config{
+		Client: b.client, DeviceID: devB, SyncAddress: syncB, ConfigDir: dir, Now: clk.now, Logf: t.Logf,
+		AddDevice: func(string, string, string) error { return nil },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := b3.Refresh(ctx); err != nil {
+		t.Fatal(err)
+	}
+	b3.CatchUp(ctx, []coreclient.InboundMessage{old, recent})
+	p := b3.Pending()
+	if len(p) != 1 || p[0].ID != reqNew.ID {
+		t.Fatalf("pending after catch-up = %+v", p)
+	}
+	if want := recent.Received.Add(RequestTTL); !p[0].Expires.Equal(want) {
+		t.Fatalf("expires = %v, want %v", p[0].Expires, want)
+	}
+	// Catching up twice does not duplicate.
+	b3.CatchUp(ctx, []coreclient.InboundMessage{recent})
+	if len(b3.Pending()) != 1 {
+		t.Fatal("duplicate request")
+	}
+}
