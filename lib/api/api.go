@@ -97,6 +97,8 @@ type service struct {
 
 	guiErrors slogutil.Recorder
 	systemLog slogutil.Recorder
+
+	ratspeakHolder // backend for /rest/ratspeak/, see api_ratspeak.go
 }
 
 var _ config.Verifier = &service{}
@@ -105,6 +107,7 @@ type Service interface {
 	suture.Service
 	config.Committer
 	WaitForStart() error
+	SetRatspeakBackend(RatspeakBackend)
 }
 
 func New(id protocol.DeviceID, cfg config.Wrapper, assetDir, tlsDefaultCommonName string, m model.Model, defaultSub, diskSub events.BufferedSubscription, evLogger events.Logger, discoverer discover.Manager, connectionsService connections.Service, urService *ur.Service, fss model.FolderSummaryService, errors, systemLog slogutil.Recorder, noUpgrade bool, miscDB *db.Typed) Service {
@@ -284,6 +287,9 @@ func (s *service) Serve(ctx context.Context) error {
 	restMux.HandlerFunc(http.MethodGet, "/rest/system/loglevels", s.getSystemDebug)           // -
 	restMux.HandlerFunc(http.MethodGet, "/rest/system/log", s.getSystemLog)                   // [since]
 	restMux.HandlerFunc(http.MethodGet, "/rest/system/log.txt", s.getSystemLogTxt)            // [since]
+	restMux.HandlerFunc(http.MethodGet, "/rest/ratspeak/status", s.getRatspeakStatus)         // -
+	restMux.HandlerFunc(http.MethodGet, "/rest/ratspeak/pending", s.getRatspeakPending)       // -
+	restMux.HandlerFunc(http.MethodGet, "/rest/ratspeak/paired", s.getRatspeakPaired)         // -
 
 	// The POST handlers
 	restMux.HandlerFunc(http.MethodPost, "/rest/db/prio", s.postDBPrio)                          // folder file
@@ -302,6 +308,10 @@ func (s *service) Serve(ctx context.Context) error {
 	restMux.HandlerFunc(http.MethodPost, "/rest/system/pause", s.makeDevicePauseHandler(true))   // [device]
 	restMux.HandlerFunc(http.MethodPost, "/rest/system/resume", s.makeDevicePauseHandler(false)) // [device]
 	restMux.HandlerFunc(http.MethodPost, "/rest/system/loglevels", s.postSystemDebug)            // [enable] [disable]
+	restMux.HandlerFunc(http.MethodPost, "/rest/ratspeak/mode", s.postRatspeakMode)              // <body>
+	restMux.HandlerFunc(http.MethodPost, "/rest/ratspeak/pair", s.postRatspeakPair)              // <body>
+	restMux.HandlerFunc(http.MethodPost, "/rest/ratspeak/approve", s.postRatspeakApprove)        // <body>
+	restMux.HandlerFunc(http.MethodPost, "/rest/ratspeak/deny", s.postRatspeakDeny)              // <body>
 
 	// The DELETE handlers
 	restMux.HandlerFunc(http.MethodDelete, "/rest/cluster/pending/devices", s.deletePendingDevices) // device
