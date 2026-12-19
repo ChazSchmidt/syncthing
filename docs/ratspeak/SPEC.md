@@ -73,8 +73,12 @@ Syncthing fork                                Ratspeak Core (ratspeakd)
 
 Additive command for Core's 1.x API, intended for upstream.
 
-- Input `{ "label": string }`; reply `{ "label", "private_key_base64",
-  "identity_hash" }`.
+- Input `{ "label", "passcode"?, "confirmed"? }`; reply `{ "label",
+  "private_key_base64", "identity_hash" }`.
+- Like Core's key exports, it needs the identity's passcode when the identity
+  has one, otherwise `confirmed: true`. Syncthing asks for the passcode once,
+  when Ratspeak mode is turned on, and stores the derived key; it never stores
+  the passcode.
 - Label: 1–128 bytes of printable ASCII. Syncthing uses
   `syncthing/<device-id>`.
 - `child = HKDF-SHA256(ikm = active identity's 64-byte private key,
