@@ -201,8 +201,9 @@ announces show that a sync destination exists.
 - Per-share identities, so different peers can't link shares to one owner.
 - Bluetooth and LoRa links through Core's interfaces.
 - Android.
-- A scoped Core capability ("own one address, send and receive, no key access")
-  so Syncthing needs neither `cli` access nor the shared instance.
+- A scoped Core capability that lets an app own one address and send and
+  receive on it without key access, so Syncthing needs neither `cli` access nor
+  the shared instance.
 - An approve button in the messenger instead of typed codes.
 
 ## Open questions
