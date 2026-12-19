@@ -12,7 +12,8 @@
 #                      (default: node-<hostname>)
 #   --server ID        public transport node: ratspeak-ruby, ratspeak-emerald
 #                      or ratspeak-diamond (default: ratspeak-diamond)
-#   --src DIR          where Ratspeak Core and rsReticulum are cloned
+#   --src DIR          where Ratspeak Core and its sibling repos (rsReticulum,
+#                      rsLXMF, rsLXST, lrgp-rs) are cloned
 #                      (default: the directory containing this clone)
 #   --core-bin DIR     use ratspeakd and ratspeakctl from DIR instead of
 #                      building Core (no derived sync identity without the
@@ -40,7 +41,7 @@ linger=0
 
 CORE_REPO="https://github.com/ChazSchmidt/ratspeak-core"
 CORE_BRANCH="ratspeak-sync/derive-child-key"
-RNS_REPO="https://github.com/ratspeak/rsReticulum"
+DEPS_BASE="https://github.com/ratspeak"
 CORE_UNIT="ratspeakd-sync.service"
 ST_UNIT="syncthing-ratspeak.service"
 GUI="127.0.0.1:8385"
@@ -117,9 +118,22 @@ else
       git clone --quiet ${3:+-b "$3"} "$1" "$2"
     fi
   }
-  info "Fetching Ratspeak Core and rsReticulum into $src"
+  # Core builds against sibling checkouts of these repos, at the revisions
+  # pinned in its CI workflow (RATSPEAK_<NAME>_REF).
+  pinned() { # dir url ref-variable
+    local ref
+    ref="$(sed -n "s/^ *$3: *\([0-9a-f]\{40\}\) *\$/\1/p" "$src/ratspeak-core/.github/workflows/ci.yml")"
+    [ -n "$ref" ] || die "no $3 in ratspeak-core/.github/workflows/ci.yml"
+    [ -d "$1/.git" ] || git clone --quiet "$2" "$1"
+    git -C "$1" cat-file -e "$ref^{commit}" 2>/dev/null || git -C "$1" fetch --quiet origin
+    git -C "$1" -c advice.detachedHead=false checkout --quiet "$ref"
+  }
+  info "Fetching Ratspeak Core and its sibling repos into $src"
   clone "$CORE_REPO" "$src/ratspeak-core" "$CORE_BRANCH"
-  clone "$RNS_REPO" "$src/rsReticulum"
+  pinned "$src/rsReticulum" "$DEPS_BASE/rsReticulum" RATSPEAK_RSRETICULUM_REF
+  pinned "$src/rsLXMF" "$DEPS_BASE/rsLXMF" RATSPEAK_RSLXMF_REF
+  pinned "$src/rsLXST" "$DEPS_BASE/rsLXST" RATSPEAK_RSLXST_REF
+  pinned "$src/lrgp-rs" "$DEPS_BASE/lrgp-rs" RATSPEAK_LRGP_REF
   info "Building ratspeakd and ratspeakctl (first build takes a while)"
   (cd "$src/ratspeak-core" &&
     cargo build --release -p ratspeak-host --bin ratspeakd --bin ratspeakctl)

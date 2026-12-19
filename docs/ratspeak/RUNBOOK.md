@@ -23,7 +23,9 @@ implementation.
 - The Go version in `go.mod`, or a prebuilt `syncthing` binary from this fork.
 - Ratspeak Core's headless host: `ratspeakd` and `ratspeakctl` from the
   `ratspeakd-<version>-<target>.tar.gz` release archive, or built with
-  `cargo build --release -p ratspeak-host --bin ratspeakd --bin ratspeakctl`.
+  `cargo build --release -p ratspeak-host --bin ratspeakd --bin ratspeakctl`,
+  with rsReticulum, rsLXMF, rsLXST and lrgp-rs checked out next to it at the
+  revisions pinned in its `.github/workflows/ci.yml` (`setup.sh` does this).
   Put both in `~/.local/bin`.
 - Ratspeak Core and Syncthing run as the **same OS user** (Core's host socket
   is mode 0600).
