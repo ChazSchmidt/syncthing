@@ -219,7 +219,8 @@ func New(cfg config.Wrapper, apiSvc BackendSetter, appVersion string) *Service
 `contrib/ratspeak/install.sh` builds the fork, installs it as
 `syncthing-ratspeak` with its own config directory and GUI port, and adds a
 systemd user unit that starts after ratspeakd. It does not touch an existing
-Syncthing install. See `RUNBOOK.md` for a three-node test.
+Syncthing install. See `RUNBOOK.md` for a three-node test, and `AGENT.md`
+to have a coding agent do the setup.
 
 ## Privacy
 
