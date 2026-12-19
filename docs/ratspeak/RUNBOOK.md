@@ -149,9 +149,9 @@ config).
 
    ```bash
    st config/options | jq '{globalAnnounceEnabled, localAnnounceEnabled, relaysEnabled, natEnabled, listenAddresses}'
-   # expect four false values and "rat://" in listenAddresses
+   # expect four false values and "rat://local" in listenAddresses
    st system/status | jq 'has("discoveryEnabled"), .connectionServiceStatus'
-   # expect false (key absent when both discovery types are off), and a "rat://" listener without error
+   # expect false (key absent when both discovery types are off), and a "rat://local" listener without error
    ```
 
 3. Check the status card **(depends)**: `st ratspeak/status | jq`. Expect Core

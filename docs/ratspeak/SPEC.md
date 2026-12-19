@@ -54,7 +54,7 @@ Syncthing fork                                Ratspeak Core (ratspeakd)
   OS user) to read the active identity, derive the sync identity, and send and
   receive pairing messages.
 - **Addresses.** New URL scheme `rat`. Device address `rat://<32 hex
-  destination hash>`; listen address `rat://`.
+  destination hash>`; listen address `rat://local` (`rat://` does not survive URL parsing).
 
 ### Identity
 
@@ -114,7 +114,7 @@ codes are single use, and three wrong codes cancel a request.
 ### Ratspeak mode
 
 Turning it on sets `globalAnnounceEnabled`, `localAnnounceEnabled`,
-`relaysEnabled` and `natEnabled` to false and adds `rat://` to the listen
+`relaysEnabled` and `natEnabled` to false and adds `rat://local` to the listen
 addresses. Turning it off restores the previous values.
 
 ### REST and GUI

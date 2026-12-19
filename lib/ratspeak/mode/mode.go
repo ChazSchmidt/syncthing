@@ -7,7 +7,7 @@
 // Package mode switches Syncthing in and out of Ratspeak mode.
 //
 // Ratspeak mode turns off global discovery, local discovery, relays and NAT
-// traversal, and adds the "rat://" listen address so that peers are reached
+// traversal, and adds the "rat://local" listen address so that peers are reached
 // only over Reticulum. The option values in effect before the switch are saved
 // to a small JSON file next to config.xml so that turning the mode off
 // restores them, also after a restart.
@@ -28,8 +28,8 @@ import (
 
 const (
 	// ListenAddress is the listen address that means "listen on this
-	// device's sync destination".
-	ListenAddress = "rat://"
+	// device's sync destination". It must match connections.RatListenAddress.
+	ListenAddress = "rat://local"
 
 	// StateFileName is the name of the state file, kept in the same
 	// directory as config.xml.
@@ -45,9 +45,9 @@ type Saved struct {
 	LocalAnnounceEnabled  bool `json:"localAnnounceEnabled"`
 	RelaysEnabled         bool `json:"relaysEnabled"`
 	NATEnabled            bool `json:"natEnabled"`
-	// ListenAddressAdded is true if Ratspeak mode added "rat://" to the
-	// listen addresses, so that turning it off removes it again. A
-	// "rat://" entry that was there before is left alone.
+	// ListenAddressAdded is true if Ratspeak mode added ListenAddress to the
+	// listen addresses, so that turning it off removes it again. An entry
+	// that was there before is left alone.
 	ListenAddressAdded bool `json:"listenAddressAdded"`
 }
 
