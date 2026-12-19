@@ -123,7 +123,7 @@ if [ ! -e "$ST_HOME/config.xml" ]; then
     g="$(prev globalAnnounceEnabled)" l="$(prev localAnnounceEnabled)"
     r="$(prev relaysEnabled)" n="$(prev natEnabled)"
     added=true
-    grep -q '<listenAddress>rat://</listenAddress>' "$cfg" && added=false
+    grep -q '<listenAddress>rat://local</listenAddress>' "$cfg" && added=false
 
     for key in globalAnnounceEnabled localAnnounceEnabled relaysEnabled natEnabled; do
       sed -i "s|<$key>true</$key>|<$key>false</$key>|" "$cfg"
@@ -133,10 +133,10 @@ if [ ! -e "$ST_HOME/config.xml" ]; then
       # Insert after the last <listenAddress> element, same indentation.
       last="$(grep -n '<listenAddress>' "$cfg" | tail -n 1 | cut -d: -f1)"
       [ -n "$last" ] || die "no <listenAddress> in $cfg"
-      awk -v last="$last" '{ print } NR == last { sub(/<listenAddress>.*/, ""); print $0 "<listenAddress>rat://</listenAddress>" }' \
+      awk -v last="$last" '{ print } NR == last { sub(/<listenAddress>.*/, ""); print $0 "<listenAddress>rat://local</listenAddress>" }' \
         "$cfg" >"$workdir/config.xml"
       cat "$workdir/config.xml" >"$cfg" # keeps the file's 0600 mode
-      grep -q '<listenAddress>rat://</listenAddress>' "$cfg" || die "could not add rat:// to $cfg"
+      grep -q '<listenAddress>rat://local</listenAddress>' "$cfg" || die "could not add rat://local to $cfg"
     fi
 
     (umask 077 && cat >"$ST_HOME/ratspeak-mode.json") <<EOF

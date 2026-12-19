@@ -24,6 +24,9 @@ Status: experimental. Expect to fix build issues on first run.
 - Keep any code changes on a local branch and summarize them. Push or open a
   pull request only if the user asks.
 
+A person without an agent can run `contrib/ratspeak/setup.sh` instead; it
+performs sections 1 to 5 in one go.
+
 ## 1. Get the code
 
 In a working directory, for example `~/src`:

@@ -216,6 +216,16 @@ func New(cfg config.Wrapper, apiSvc BackendSetter, appVersion string) *Service
 
 ## Install
 
+Quick start on a Linux node, from a clone of this branch:
+
+```bash
+contrib/ratspeak/setup.sh --name node-p
+```
+
+It builds Ratspeak Core and this fork, runs Core with its own profile,
+connects to a public Ratspeak transport node and installs Syncthing with
+Ratspeak mode on. Pairing and any PIN are done in the GUI.
+
 `contrib/ratspeak/install.sh` builds the fork, installs it as
 `syncthing-ratspeak` with its own config directory and GUI port, and adds a
 systemd user unit that starts after ratspeakd. It does not touch an existing
