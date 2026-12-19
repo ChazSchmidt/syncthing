@@ -90,7 +90,8 @@ if [ -n "$binary" ]; then
 else
   command -v go >/dev/null || die "go not found; install the Go version in go.mod or pass --binary"
   info "Building ./cmd/syncthing in $repo_root"
-  (cd "$repo_root" && go build -o "$workdir/syncthing" ./cmd/syncthing)
+  # go mod tidy fills in go.sum entries for new dependencies (Reticulum-Go).
+  (cd "$repo_root" && go mod tidy && go build -o "$workdir/syncthing" ./cmd/syncthing)
   src="$workdir/syncthing"
 fi
 "$src" --version >/dev/null 2>&1 || die "$src does not run (--version failed)"
