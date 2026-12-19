@@ -64,6 +64,7 @@ Use the Go version named in `go.mod`.
 ```bash
 cd syncthing
 go mod tidy
+go run build.go assets   # generates the embedded GUI (lib/api/auto)
 go build ./cmd/syncthing
 go test ./lib/ratspeak/... ./lib/api/ ./lib/connections/ ./lib/syncthing/
 ```

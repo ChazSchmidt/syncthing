@@ -194,7 +194,8 @@ ctl join_official_server "$(jq -cn --arg id "$server" '{id: $id, acceptLimits: t
 # 2. Syncthing fork
 info "Building the Syncthing fork"
 mkdir -p "$repo_root/bin"
-(cd "$repo_root" && go mod tidy && go build -o "$repo_root/bin/syncthing-ratspeak" ./cmd/syncthing)
+(cd "$repo_root" && go mod tidy && go run build.go assets &&
+  go build -o "$repo_root/bin/syncthing-ratspeak" ./cmd/syncthing)
 "$repo_root/contrib/ratspeak/install.sh" \
   --binary "$repo_root/bin/syncthing-ratspeak" --core-unit "$CORE_UNIT" --no-start
 
