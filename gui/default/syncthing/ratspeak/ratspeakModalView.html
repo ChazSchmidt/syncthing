@@ -1,0 +1,241 @@
+<div ng-controller="RatspeakController">
+<modal id="ratspeak" status="default" icon="fas fa-share-alt" heading="{{'Ratspeak' | translate}}" large="yes" closeable="yes">
+  <div class="modal-body">
+
+    <p ng-if="!ratspeak.loaded" translate>Loading...</p>
+
+    <div ng-if="ratspeak.loaded && !ratspeak.available" class="alert alert-warning">
+      <p translate>Ratspeak mode is not available.</p>
+      <p class="text-monospace small">{{ratspeak.unavailableReason}}</p>
+    </div>
+
+    <div ng-if="ratspeak.loaded && ratspeak.available">
+
+      <!-- Mode -->
+      <div class="form-group">
+        <div class="checkbox">
+          <label>
+            <input id="ratspeakEnabled" type="checkbox" ng-model="ratspeak.enabled" ng-change="ratspeakSetMode()" ng-disabled="ratspeak.modeBusy" />
+            <span translate>Ratspeak mode</span>
+          </label>
+        </div>
+        <p class="help-block" translate>When on, global discovery, local discovery, relays and NAT traversal are turned off and devices connect through Ratspeak only. Turning it off restores the previous settings.</p>
+        <p class="text-danger" ng-if="ratspeak.modeError">{{ratspeak.modeError}}</p>
+
+        <!-- One-time PIN, asked for when Core needs it to derive the sync identity -->
+        <div class="well well-sm" ng-if="ratspeak.pin.needed">
+          <form name="ratspeakPINForm" ng-submit="ratspeakSubmitPIN()" autocomplete="off" novalidate>
+            <label for="ratspeakPIN" translate>Ratspeak identity PIN</label>
+            <p class="help-block" translate>This Ratspeak identity has a PIN. Ratspeak Core needs it once to derive the sync identity. The PIN is not stored.</p>
+            <div class="input-group">
+              <input id="ratspeakPIN" name="pin" type="password" class="form-control" ng-model="ratspeak.pin.value" autocomplete="off" ng-disabled="ratspeak.modeBusy" />
+              <div class="input-group-btn">
+                <button type="submit" class="btn btn-primary" ng-disabled="!ratspeak.pin.value || ratspeak.modeBusy">
+                  <span translate>Turn On</span>
+                </button>
+                <button type="button" class="btn btn-default" ng-if="!ratspeak.status.enabled" ng-click="ratspeakCancelPIN()" ng-disabled="ratspeak.modeBusy">
+                  <span translate>Cancel</span>
+                </button>
+              </div>
+            </div>
+          </form>
+          <p class="text-danger" ng-if="ratspeak.pin.error" style="margin-top: 0.5em;">{{ratspeak.pin.error}}</p>
+          <p class="text-danger" ng-if="ratspeak.pin.triesLeft !== null">
+            <span class="fas fa-exclamation-triangle"></span>&nbsp;<strong translate translate-value-count="{{ratspeak.pin.triesLeft}}">Tries left before Ratspeak Core erases this identity: {%count%}</strong>
+          </p>
+          <p class="help-block small" ng-if="ratspeak.pin.triesLeft === null" translate>Wrong PINs count toward Ratspeak Core's limit. Too many in a row erase the identity.</p>
+        </div>
+      </div>
+
+      <!-- Status -->
+      <div class="panel panel-default">
+        <div class="panel-heading">
+          <h4 class="panel-title"><span class="fas fa-fw fa-heartbeat"></span>&nbsp;<span translate>Status</span></h4>
+        </div>
+        <div class="panel-body">
+          <div class="alert alert-warning" ng-if="ratspeak.status.error && !ratspeak.status.pinRequired">{{ratspeak.status.error}}</div>
+          <div class="row">
+            <div class="col-md-7">
+              <table class="table table-condensed">
+                <tbody>
+                  <tr>
+                    <th><span class="fas fa-fw fa-plug"></span>&nbsp;<span translate>Ratspeak Core</span></th>
+                    <td class="text-right">
+                      <span ng-if="ratspeak.status.coreReachable" class="text-success" translate>Reachable</span>
+                      <span ng-if="!ratspeak.status.coreReachable" class="text-danger" translate>Not reachable</span>
+                    </td>
+                  </tr>
+                  <tr>
+                    <th><span class="fas fa-fw fa-exchange"></span>&nbsp;<span translate>Shared instance</span></th>
+                    <td class="text-right">
+                      <span ng-if="ratspeak.status.sharedInstanceReachable" class="text-success" translate>Reachable</span>
+                      <span ng-if="!ratspeak.status.sharedInstanceReachable" class="text-danger" translate>Not reachable</span>
+                    </td>
+                  </tr>
+                  <tr ng-if="ratspeak.status.displayName">
+                    <th><span class="fas fa-fw fa-user"></span>&nbsp;<span translate>Ratspeak name</span></th>
+                    <td class="text-right">{{ratspeak.status.displayName}}</td>
+                  </tr>
+                  <tr>
+                    <th><span class="fas fa-fw fa-key"></span>&nbsp;<span translate>Sync identity</span></th>
+                    <td class="text-right" ng-switch="ratspeak.status.identitySource">
+                      <span ng-switch-when="derived" translate>Derived from primary identity</span>
+                      <span ng-switch-when="fallback" class="text-warning" translate>Fallback (random, stored locally)</span>
+                      <span ng-switch-default translate>Unknown</span>
+                    </td>
+                  </tr>
+                </tbody>
+              </table>
+              <p class="help-block" ng-if="ratspeak.status.identitySource == 'fallback'" translate>Core could not derive a sync identity (older Core, or a hardware identity). A random identity stored in the Syncthing configuration directory is used instead and must be backed up with it.</p>
+
+              <label translate>Primary Ratspeak address</label>
+              <div ng-if="ratspeak.status.primaryAddress" class="input-group">
+                <div class="well well-sm form-control text-monospace select-on-click" style="height: auto;">{{ratspeak.status.primaryAddress}}</div>
+                <div class="input-group-btn">
+                  <button type="button" class="btn btn-default" ng-click="copyToClipboard($event, ratspeak.status.primaryAddress)" aria-label="{{'Copy' | translate}}">
+                    <span class="fa fa-lg fa-clone"></span>
+                  </button>
+                </div>
+              </div>
+              <p ng-if="!ratspeak.status.primaryAddress" class="text-muted" translate>Not available</p>
+              <p class="help-block" translate>Give this address to the owner of another device so they can add this device from their Ratspeak page.</p>
+
+              <a href="" ng-click="ratspeak.showAdvanced = !ratspeak.showAdvanced">
+                <span class="fas fa-fw" ng-class="ratspeak.showAdvanced ? 'fa-caret-down' : 'fa-caret-right'"></span>&nbsp;<span translate>Advanced</span>
+              </a>
+              <div ng-if="ratspeak.showAdvanced" style="margin-top: 0.5em;">
+                <label translate>Sync address</label>
+                <div class="well well-sm text-monospace select-on-click">{{ratspeak.status.syncAddress || '-'}}</div>
+                <p class="help-block" translate>Destination used for sync traffic. It is exchanged during pairing and does not need to be shared by hand.</p>
+              </div>
+            </div>
+            <div class="col-md-5 text-center" ng-if="ratspeak.status.primaryAddress">
+              <img class="img-thumbnail" ng-src="{{ratspeakQRURL(ratspeak.status.primaryAddress)}}" height="200" width="200" alt="{{'QR code' | translate}}" />
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Add device -->
+      <div class="panel panel-default">
+        <div class="panel-heading">
+          <h4 class="panel-title"><span class="fas fa-fw fa-plus"></span>&nbsp;<span translate>Add Device</span></h4>
+        </div>
+        <div class="panel-body">
+          <form role="form" name="ratspeakAddForm" novalidate ng-submit="ratspeakAddForm.$valid && ratspeakAddDevice(ratspeakAddForm)">
+            <div class="form-group" ng-class="{'has-error': ratspeakAddForm.address.$invalid && ratspeakAddForm.address.$dirty}">
+              <label for="ratspeakPeerAddress" translate>Primary Ratspeak address of the other device</label>
+              <input id="ratspeakPeerAddress" name="address" class="form-control text-monospace" type="text" autocomplete="off" ng-model="ratspeak.add.address" required ng-pattern="/^\s*<?[0-9a-fA-F]{32}>?\s*$/" />
+              <p class="help-block" ng-if="ratspeakAddForm.address.$error.pattern && ratspeakAddForm.address.$dirty" translate>The address should be 32 hexadecimal characters.</p>
+            </div>
+            <div class="form-group" ng-class="{'has-error': ratspeakAddForm.name.$invalid && ratspeakAddForm.name.$dirty}">
+              <label for="ratspeakPeerName" translate>Device Name</label>
+              <input id="ratspeakPeerName" name="name" class="form-control" type="text" ng-model="ratspeak.add.name" required maxlength="64" />
+            </div>
+            <p class="help-block" translate>A pairing request with a six-character code is sent to that address as a Ratspeak message. The other device's owner approves it by entering the code on their Ratspeak page.</p>
+            <p class="text-danger" ng-if="ratspeak.addError">{{ratspeak.addError}}</p>
+            <p class="text-success" ng-if="ratspeak.addSent" translate>Request sent. Waiting for the other device to approve.</p>
+            <button type="submit" class="btn btn-primary btn-sm" ng-disabled="ratspeakAddForm.$invalid || ratspeak.addBusy || !ratspeak.status.coreReachable">
+              <span class="fas fa-paper-plane"></span>&nbsp;<span translate>Send Request</span>
+            </button>
+          </form>
+        </div>
+      </div>
+
+      <!-- Pending requests -->
+      <div class="panel panel-default">
+        <div class="panel-heading">
+          <h4 class="panel-title"><span class="fas fa-fw fa-hourglass-half"></span>&nbsp;<span translate>Pending Requests</span></h4>
+        </div>
+        <div class="panel-body">
+          <p class="text-danger" ng-if="ratspeak.listError">{{ratspeak.listError}}</p>
+          <p ng-if="ratspeak.pending.length == 0" class="text-muted" translate>No pending requests.</p>
+
+          <div ng-repeat="req in ratspeakIncoming() track by req.id" class="well well-sm">
+            <div>
+              <strong>{{req.peerName}}</strong>
+              <span class="text-monospace small">{{req.peerAddress}}</span>
+            </div>
+            <div class="small text-muted" ng-if="req.expires">
+              <span translate>Expires</span>&nbsp;{{req.expires | date:'yyyy-MM-dd HH:mm'}}
+            </div>
+            <div class="small text-muted" ng-if="req.attemptsLeft">
+              <span translate>Attempts left</span>&nbsp;{{req.attemptsLeft}}
+            </div>
+            <p class="text-warning small" ng-if="req.signatureValid === null || req.signatureValid === undefined">
+              <span class="fas fa-exclamation-triangle"></span>&nbsp;<span translate>Ratspeak Core did not report whether this message was signed by its sender.</span>
+            </p>
+            <p class="text-danger small" ng-if="req.signatureValid === false">
+              <span class="fas fa-exclamation-circle"></span>&nbsp;<span translate>The message signature is not valid.</span>
+            </p>
+            <form class="form-inline" ng-submit="ratspeakCodeValid(req) && ratspeakApprove(req)" style="margin-top: 0.5em;">
+              <div class="form-group">
+                <label class="sr-only" for="ratspeakCode-{{req.id}}" translate>Code</label>
+                <input id="ratspeakCode-{{req.id}}" class="form-control input-sm text-monospace" type="text" autocomplete="off" maxlength="8" size="10" style="text-transform: uppercase;" ng-model="ratspeak.codes[req.id]" placeholder="{{'Code' | translate}}" />
+              </div>
+              <button type="submit" class="btn btn-success btn-sm" ng-disabled="!ratspeakCodeValid(req) || ratspeak.busy[req.id]">
+                <span class="fas fa-check"></span>&nbsp;<span translate>Approve</span>
+              </button>
+              <button type="button" class="btn btn-default btn-sm" ng-click="ratspeakDeny(req)" ng-disabled="ratspeak.busy[req.id]">
+                <span class="fas fa-times"></span>&nbsp;<span translate>Deny</span>
+              </button>
+            </form>
+            <p class="help-block small" translate>Enter the code from the Ratspeak message this device received.</p>
+            <p class="text-danger small" ng-if="ratspeak.errors[req.id]">{{ratspeak.errors[req.id]}}</p>
+          </div>
+
+          <div ng-repeat="req in ratspeakOutgoing() track by req.id" class="well well-sm">
+            <div>
+              <strong>{{req.peerName}}</strong>
+              <span class="text-monospace small">{{req.peerAddress}}</span>
+            </div>
+            <div class="small text-muted">
+              <span translate>Waiting for the other device to approve.</span>
+              <span ng-if="req.expires"><span translate>Expires</span>&nbsp;{{req.expires | date:'yyyy-MM-dd HH:mm'}}</span>
+            </div>
+            <button type="button" class="btn btn-default btn-sm" ng-click="ratspeakDeny(req)" ng-disabled="ratspeak.busy[req.id]" style="margin-top: 0.5em;">
+              <span class="fas fa-times"></span>&nbsp;<span translate>Cancel</span>
+            </button>
+            <p class="text-danger small" ng-if="ratspeak.errors[req.id]">{{ratspeak.errors[req.id]}}</p>
+          </div>
+        </div>
+      </div>
+
+      <!-- Paired devices -->
+      <div class="panel panel-default">
+        <div class="panel-heading">
+          <h4 class="panel-title"><span class="fas fa-fw fa-link"></span>&nbsp;<span translate>Paired Devices</span></h4>
+        </div>
+        <div class="panel-body">
+          <p ng-if="ratspeak.paired.length == 0" class="text-muted" translate>No devices paired through Ratspeak yet.</p>
+          <table class="table table-condensed table-striped" ng-if="ratspeak.paired.length > 0">
+            <thead>
+              <tr>
+                <th translate>Device Name</th>
+                <th translate>Device ID</th>
+                <th translate>Ratspeak address</th>
+                <th translate>Paired</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr ng-repeat="dev in ratspeak.paired track by dev.deviceID">
+                <td>{{dev.name}}</td>
+                <td class="text-monospace small">{{dev.deviceID.substr(0, 7)}}</td>
+                <td class="text-monospace small">{{dev.peerAddress}}</td>
+                <td class="small">{{dev.paired | date:'yyyy-MM-dd HH:mm'}}</td>
+              </tr>
+            </tbody>
+          </table>
+          <p class="help-block" translate>Share folders with paired devices from the normal folder settings.</p>
+        </div>
+      </div>
+
+    </div>
+  </div>
+  <div class="modal-footer">
+    <button type="button" class="btn btn-default btn-sm" data-dismiss="modal">
+      <span class="fas fa-times"></span>&nbsp;<span translate>Close</span>
+    </button>
+  </div>
+</modal>
+</div>
