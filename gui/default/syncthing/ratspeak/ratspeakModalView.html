@@ -21,6 +21,30 @@
         </div>
         <p class="help-block" translate>When on, global discovery, local discovery, relays and NAT traversal are turned off and devices connect through Ratspeak only. Turning it off restores the previous settings.</p>
         <p class="text-danger" ng-if="ratspeak.modeError">{{ratspeak.modeError}}</p>
+
+        <!-- One-time PIN, asked for when Core needs it to derive the sync identity -->
+        <div class="well well-sm" ng-if="ratspeak.pin.needed">
+          <form name="ratspeakPINForm" ng-submit="ratspeakSubmitPIN()" autocomplete="off" novalidate>
+            <label for="ratspeakPIN" translate>Ratspeak identity PIN</label>
+            <p class="help-block" translate>This Ratspeak identity has a PIN. Ratspeak Core needs it once to derive the sync identity. The PIN is not stored.</p>
+            <div class="input-group">
+              <input id="ratspeakPIN" name="pin" type="password" class="form-control" ng-model="ratspeak.pin.value" autocomplete="off" ng-disabled="ratspeak.modeBusy" />
+              <div class="input-group-btn">
+                <button type="submit" class="btn btn-primary" ng-disabled="!ratspeak.pin.value || ratspeak.modeBusy">
+                  <span translate>Turn On</span>
+                </button>
+                <button type="button" class="btn btn-default" ng-if="!ratspeak.status.enabled" ng-click="ratspeakCancelPIN()" ng-disabled="ratspeak.modeBusy">
+                  <span translate>Cancel</span>
+                </button>
+              </div>
+            </div>
+          </form>
+          <p class="text-danger" ng-if="ratspeak.pin.error" style="margin-top: 0.5em;">{{ratspeak.pin.error}}</p>
+          <p class="text-danger" ng-if="ratspeak.pin.triesLeft !== null">
+            <span class="fas fa-exclamation-triangle"></span>&nbsp;<strong translate translate-value-count="{{ratspeak.pin.triesLeft}}">Tries left before Ratspeak Core erases this identity: {%count%}</strong>
+          </p>
+          <p class="help-block small" ng-if="ratspeak.pin.triesLeft === null" translate>Wrong PINs count toward Ratspeak Core's limit. Too many in a row erase the identity.</p>
+        </div>
       </div>
 
       <!-- Status -->
@@ -29,7 +53,7 @@
           <h4 class="panel-title"><span class="fas fa-fw fa-heartbeat"></span>&nbsp;<span translate>Status</span></h4>
         </div>
         <div class="panel-body">
-          <div class="alert alert-warning" ng-if="ratspeak.status.error">{{ratspeak.status.error}}</div>
+          <div class="alert alert-warning" ng-if="ratspeak.status.error && !ratspeak.status.pinRequired">{{ratspeak.status.error}}</div>
           <div class="row">
             <div class="col-md-7">
               <table class="table table-condensed">
@@ -62,7 +86,7 @@
                   </tr>
                 </tbody>
               </table>
-              <p class="help-block" ng-if="ratspeak.status.identitySource == 'fallback'" translate>Core does not support derived child identities. A random identity stored in the Syncthing configuration directory is used instead and must be backed up with it.</p>
+              <p class="help-block" ng-if="ratspeak.status.identitySource == 'fallback'" translate>Core could not derive a sync identity (older Core, or a hardware identity). A random identity stored in the Syncthing configuration directory is used instead and must be backed up with it.</p>
 
               <label translate>Primary Ratspeak address</label>
               <div ng-if="ratspeak.status.primaryAddress" class="input-group">

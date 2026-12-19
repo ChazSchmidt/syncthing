@@ -145,6 +145,9 @@ config).
 1. Open the Ratspeak page. Mode should already be on (seeded by `install.sh`);
    if not, turn it on **(depends)**:
    `st ratspeak/mode -X POST -d '{"enabled":true}'`
+   If the primary identity has a PIN, the page asks for it once. Use the page
+   rather than the command line, so the PIN does not end up in shell history.
+   Wrong PINs count toward Core's limit; ten in a row erase the identity.
 2. Check the options:
 
    ```bash

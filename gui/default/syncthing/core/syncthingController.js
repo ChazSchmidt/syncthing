@@ -1488,6 +1488,8 @@ angular.module('syncthing.core')
             var conn = $scope.connections[deviceID];
             if (!conn) return "-1";
             var type = "disconnected";
+            // Ratspeak links run over Reticulum; LAN or WAN does not apply.
+            if (conn.connected && conn.type.indexOf('rat') === 0) return "rat";
             if (conn.type.indexOf('relay') === 0) type = "relay";
             else if (conn.type.indexOf('quic') === 0) type = "quic";
             else if (conn.type.indexOf('tcp') === 0) type = "tcp";
@@ -1512,6 +1514,8 @@ angular.module('syncthing.core')
                     return $translate.instant('TCP WAN');
                 case "tcplan":
                     return $translate.instant('TCP LAN');
+                case "rat":
+                    return $translate.instant('Ratspeak');
                 default:
                     return $translate.instant('Disconnected');
             }
@@ -1524,6 +1528,7 @@ angular.module('syncthing.core')
                 return "reception-4";
             case "tcpwan":
             case "quicwan":
+            case "rat":
                 return "reception-3";
             case "relaylan":
                 return "reception-2";
@@ -1547,6 +1552,8 @@ angular.module('syncthing.core')
                     return $translate.instant('Using a direct TCP connection over WAN');
                 case "tcplan":
                     return $translate.instant('Using a direct TCP connection over LAN');
+                case "rat":
+                    return $translate.instant('Using a Ratspeak link over Reticulum');
                 default:
                     return $translate.instant('Unknown');
             }
@@ -1556,7 +1563,7 @@ angular.module('syncthing.core')
             if (!deviceCfg.remoteGUIPort)
                 return false;
             var conn = $scope.connections[deviceCfg.deviceID];
-            return conn && conn.connected && conn.address && conn.type.indexOf('Relay') == -1;
+            return conn && conn.connected && conn.address && conn.type.indexOf('Relay') == -1 && conn.type.indexOf('rat') !== 0;
         };
 
         $scope.remoteGUIAddress = function (deviceCfg) {

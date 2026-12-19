@@ -16,6 +16,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/syncthing/syncthing/lib/ratspeak"
 )
 
 func TestFrameRoundTrip(t *testing.T) {
@@ -124,6 +126,7 @@ type fakeHost struct {
 	hello    map[string]any
 	calls    chan map[string]any
 	noDerive bool
+	pin      string // derive_child_identity requires this passcode when set
 }
 
 func (h *fakeHost) read() (map[string]any, error) {
@@ -196,8 +199,32 @@ func (h *fakeHost) serve(reject bool) {
 				}
 				key := bytes.Repeat([]byte{7}, 64)
 				p := m["payload"].(map[string]any)
+				if h.pin != "" {
+					pass, ok := p["passcode"].(string)
+					if !ok {
+						h.send(map[string]any{"type": "reply", "id": id, "error": map[string]any{"code": "unauthorized", "message": "Enter this identity's PIN"}})
+						break
+					}
+					if pass != h.pin {
+						h.send(map[string]any{"type": "reply", "id": id, "error": map[string]any{"code": "unauthorized", "message": "Incorrect PIN. 2 tries left before this identity is erased.", "tries_left": 2}})
+						break
+					}
+				} else if p["confirmed"] != true {
+					h.send(map[string]any{"type": "reply", "id": id, "error": map[string]any{"code": "bad_request", "message": "Confirm before showing or exporting this identity's key"}})
+					break
+				}
 				h.send(map[string]any{"type": "reply", "id": id, "result": map[string]any{
 					"label": p["label"], "private_key_base64": base64.StdEncoding.EncodeToString(key), "identity_hash": "22",
+				}})
+			case "api_search_messages":
+				msg := func(dir, src, content string, ts float64) map[string]any {
+					return map[string]any{"id": "m-" + dir, "source": src, "destination": strings.Repeat("cd", 16), "content": content,
+						"title": "", "timestamp": ts, "state": "delivered", "direction": dir}
+				}
+				h.send(map[string]any{"type": "reply", "id": id, "result": []any{
+					msg("inbound", strings.Repeat("ab", 16), EncodeContent("pair?", []byte(`{"v":1}`)), 1700000100),
+					msg("outbound", strings.Repeat("cd", 16), EncodeContent("pair?", []byte(`{"v":1}`)), 1700000050),
+					msg("inbound", strings.Repeat("ab", 16), "mentions "+PayloadPrefix+" only", 1700000000),
 				}})
 			default:
 				h.send(map[string]any{"type": "reply", "id": id, "error": map[string]any{"code": "unknown_command", "message": "?"}})
@@ -279,21 +306,93 @@ func TestCalls(t *testing.T) {
 		t.Fatalf("content = %q", args["content"])
 	}
 
-	key, err := c.DeriveChildIdentity(ctx, "syncthing/ABC")
+	key, err := c.DeriveChildIdentityWithAuth(ctx, "syncthing/ABC", nil, true)
 	if err != nil || len(key) != 64 || key[0] != 7 {
 		t.Fatalf("derive: %v %v", key, err)
 	}
 	call = <-h.calls
-	if call["payload"].(map[string]any)["label"] != "syncthing/ABC" {
+	if p := call["payload"].(map[string]any); p["label"] != "syncthing/ABC" || p["confirmed"] != true || p["passcode"] != nil {
 		t.Fatalf("derive payload = %v", call["payload"])
+	}
+	if call["type"] != "call" || call["name"] != "derive_child_identity" || call["igen"] != 5.0 {
+		t.Fatalf("derive call = %v", call)
+	}
+
+	id, err := c.Identity(ctx)
+	if err != nil || id.Hardware || id.LXMFAddress != strings.Repeat("cd", 16) {
+		t.Fatalf("identity: %+v %v", id, err)
+	}
+	<-h.calls
+
+	msgs, err := c.RecentPayloadMessages(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(msgs) != 1 || msgs[0].From != strings.Repeat("ab", 16) || string(msgs[0].Payload) != `{"v":1}` || msgs[0].Received.Unix() != 1700000100 {
+		t.Fatalf("messages = %+v", msgs)
+	}
+	call = <-h.calls
+	if call["payload"].(map[string]any)["q"] != PayloadPrefix {
+		t.Fatalf("search payload = %v", call["payload"])
+	}
+}
+
+func TestDerivePasscode(t *testing.T) {
+	c, h := newPair(t, false)
+	h.pin = "12\"34\\56\n"
+	ctx := context.Background()
+
+	_, err := c.DeriveChildIdentityWithAuth(ctx, "syncthing/ABC", nil, true)
+	var re *RemoteError
+	if !errors.As(err, &re) || re.Code != CodeUnauthorized || re.TriesLeft != nil {
+		t.Fatalf("no PIN: %v", err)
+	}
+	<-h.calls
+
+	_, err = c.DeriveChildIdentityWithAuth(ctx, "syncthing/ABC", []byte("000000"), false)
+	if !errors.As(err, &re) || re.Code != CodeUnauthorized || re.TriesLeft == nil || *re.TriesLeft != 2 {
+		t.Fatalf("wrong PIN: %v", err)
+	}
+	<-h.calls
+
+	pass := []byte(h.pin)
+	key, err := c.DeriveChildIdentityWithAuth(ctx, "syncthing/ABC", pass, false)
+	if err != nil || len(key) != 64 {
+		t.Fatalf("right PIN: %v", err)
+	}
+	call := <-h.calls
+	if p := call["payload"].(map[string]any); p["passcode"] != h.pin || p["confirmed"] != nil {
+		t.Fatalf("payload = %v", p)
+	}
+	if string(pass) != h.pin {
+		t.Fatal("caller's passcode was modified")
+	}
+}
+
+func TestAppendJSONString(t *testing.T) {
+	for _, s := range []string{"", "abc", "a\"b\\c", "\x00\x1f\x7f", "päss", "\xff\xfe", "\u2028"} {
+		got := appendJSONString(nil, []byte(s))
+		want, _ := json.Marshal(s)
+		var back, wantBack string
+		if err := json.Unmarshal(got, &back); err != nil {
+			t.Fatalf("%q: %s: %v", s, got, err)
+		}
+		_ = json.Unmarshal(want, &wantBack)
+		if back != wantBack {
+			t.Errorf("%q: got %q, want %q", s, back, wantBack)
+		}
 	}
 }
 
 func TestDeriveUnsupported(t *testing.T) {
 	c, _ := newPair(t, true)
-	_, err := c.DeriveChildIdentity(context.Background(), "syncthing/ABC")
-	if !errors.Is(err, ErrUnsupported) {
+	_, err := c.DeriveChildIdentityWithAuth(context.Background(), "syncthing/ABC", nil, true)
+	if !errors.Is(err, ErrUnsupported) || !errors.Is(err, ratspeak.ErrUnsupported) {
 		t.Fatalf("err = %v", err)
+	}
+	re := &RemoteError{Code: "unknown_command"}
+	if !errors.Is(re, ratspeak.ErrUnsupported) || errors.Is(&RemoteError{Code: "unauthorized"}, ratspeak.ErrUnsupported) {
+		t.Fatal("RemoteError.Is")
 	}
 }
 
