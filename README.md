@@ -1,3 +1,34 @@
+# Syncthing over Ratspeak
+
+This is a fork of [Syncthing](https://github.com/syncthing/syncthing) that
+can reach its peers over [Ratspeak](https://ratspeak.org/) instead of
+Syncthing's discovery and relay servers. Device IDs, TLS, folders and the
+sync protocol are stock Syncthing.
+
+It adds:
+
+- **Ratspeak mode.** Devices connect through a Ratspeak Core running on the
+  same machine. No IP address is published, and no discovery, relay or STUN
+  server is contacted.
+- **Pairing codes** (optional). Two devices add each other with a
+  six-character code.
+- **Owner lock** (optional). A newly added device cannot connect until the
+  owner approves it from their own Ratspeak app.
+
+**Status:** Experimental. Linux only.
+
+**Get started:** [runbook](docs/ratspeak/RUNBOOK.md) (install and use),
+[specification](docs/ratspeak/SPEC.md) (design),
+[agent guide](docs/ratspeak/AGENT.md) (assisted install).
+
+**Branches:** `ratspeak` holds this work. `main` follows upstream Syncthing
+unchanged.
+
+This fork is not affiliated with or endorsed by the Syncthing project. The
+original Syncthing README follows.
+
+---
+
 [![Syncthing][14]][15]
 
 ---
