@@ -401,6 +401,18 @@ func (s *service) handleHellos(ctx context.Context) error {
 			continue
 		}
 
+		// The Ratspeak owner lock, when on, holds devices that the owner
+		// has not approved.
+		gateName := deviceCfg.Name
+		if gateName == "" {
+			gateName = hello.DeviceName
+		}
+		if err := checkDeviceGate(remoteID, gateName); err != nil {
+			slog.InfoContext(ctx, "Connection held", remoteID.LogAttr(), slogutil.Address(c.RemoteAddr()), slogutil.Error(err))
+			c.Close()
+			continue
+		}
+
 		// Verify the name on the certificate. By default we set it to
 		// "syncthing" when generating, but the user may have replaced
 		// the certificate and used another name.

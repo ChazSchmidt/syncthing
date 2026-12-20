@@ -9,6 +9,7 @@ package service
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"os"
 	"path/filepath"
@@ -20,457 +21,510 @@ import (
 
 	"github.com/syncthing/syncthing/lib/api"
 	"github.com/syncthing/syncthing/lib/config"
+	"github.com/syncthing/syncthing/lib/connections"
 	"github.com/syncthing/syncthing/lib/protocol"
 	"github.com/syncthing/syncthing/lib/ratspeak"
-	"github.com/syncthing/syncthing/lib/ratspeak/coreclient"
 	"github.com/syncthing/syncthing/lib/ratspeak/node"
-	"github.com/syncthing/syncthing/lib/ratspeak/pairing"
 )
 
-// events records the order of start and stop steps across fakes.
-type events struct {
-	mu  sync.Mutex
-	log []string
-}
+const ownerAddr = "0123456789abcdef0123456789abcdef"
 
-func (e *events) add(s string) {
-	e.mu.Lock()
-	e.log = append(e.log, s)
-	e.mu.Unlock()
-}
+var ownerKey = []byte("owner public key")
 
-func (e *events) take() []string {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	l := e.log
-	e.log = nil
-	return l
+// fakeConfig is a configWrapper over an in-memory configuration.
+type fakeConfig struct {
+	mu   sync.Mutex
+	path string
+	id   protocol.DeviceID
+	cfg  config.Configuration
 }
-
-type fakeCore struct {
-	fakeIdentityCore
-	ev     *events
-	done   chan struct{}
-	once   sync.Once
-	recent []coreclient.InboundMessage
-}
-
-func newFakeCore(ev *events, pin string) *fakeCore {
-	return &fakeCore{fakeIdentityCore: fakeIdentityCore{pin: pin}, ev: ev, done: make(chan struct{})}
-}
-
-func (c *fakeCore) ActiveIdentity(context.Context) (string, string, error) {
-	return "cd", "Node A", nil
-}
-func (c *fakeCore) DeriveChildIdentity(context.Context, string) ([]byte, error) {
-	return nil, errors.New("not used")
-}
-func (c *fakeCore) SendMessage(context.Context, string, string, []byte) error { return nil }
-func (c *fakeCore) Messages(context.Context) (<-chan coreclient.InboundMessage, error) {
-	return make(chan coreclient.InboundMessage), nil
-}
-func (c *fakeCore) RecentPayloadMessages(context.Context) ([]coreclient.InboundMessage, error) {
-	return c.recent, nil
-}
-func (c *fakeCore) Done() <-chan struct{} { return c.done }
-func (c *fakeCore) Close() error {
-	c.once.Do(func() {
-		c.ev.add("core close")
-		close(c.done)
-	})
-	return nil
-}
-
-type fakeNode struct {
-	ev  *events
-	cfg node.NodeConfig
-}
-
-func (n *fakeNode) SyncAddress() string                            { return strings.Repeat("5a", 16) }
-func (n *fakeNode) Dial(context.Context, string) (net.Conn, error) { return nil, errors.New("no") }
-func (n *fakeNode) Listen() (net.Listener, error)                  { return nil, errors.New("no") }
-func (n *fakeNode) Announce() error                                { return nil }
-func (n *fakeNode) Close() error                                   { n.ev.add("node close"); return nil }
-func (n *fakeNode) IdentitySource() node.IdentitySource            { return node.IdentityFallback }
-func (n *fakeNode) SharedInstanceEndpoint() string                 { return "127.0.0.1:37430" }
-func (n *fakeNode) SharedInstanceConnected() bool                  { return true }
-
-type fakePairer struct {
-	ev      *events
-	cfg     pairing.Config
-	ctx     context.Context
-	caught  []coreclient.InboundMessage
-	pending []pairing.Request
-	paired  []pairing.PairedDevice
-}
-
-func (p *fakePairer) Start(ctx context.Context) error {
-	p.ctx = ctx
-	p.ev.add("pairing start")
-	go func() {
-		<-ctx.Done()
-		p.ev.add("pairing stop")
-	}()
-	return nil
-}
-func (p *fakePairer) CatchUp(_ context.Context, msgs []coreclient.InboundMessage) {
-	p.caught = append(p.caught, msgs...)
-}
-func (p *fakePairer) Status() pairing.Status {
-	return pairing.Status{SignatureCheck: pairing.SignatureNotReported}
-}
-func (p *fakePairer) RequestPair(context.Context, string, string) (pairing.Request, error) {
-	return pairing.Request{}, pairing.ErrSelf
-}
-func (p *fakePairer) Pending() []pairing.Request                    { return p.pending }
-func (p *fakePairer) Approve(context.Context, string, string) error { return pairing.ErrWrongCode }
-func (p *fakePairer) Deny(string) error                             { return pairing.ErrNotFound }
-func (p *fakePairer) Paired() []pairing.PairedDevice                { return p.paired }
-
-type fakeMode struct {
-	ev      *events
-	enabled bool
-}
-
-func (m *fakeMode) Enabled() (bool, error) { return m.enabled, nil }
-func (m *fakeMode) Enable() error          { m.enabled = true; m.ev.add("mode on"); return nil }
-func (m *fakeMode) Disable() error         { m.enabled = false; m.ev.add("mode off"); return nil }
 
 type noWait struct{}
 
 func (noWait) Wait() {}
 
-type fakeConfig struct {
-	path  string
-	myID  protocol.DeviceID
-	mu    sync.Mutex
-	cfg   config.Configuration
-	saves int
-}
-
-func (c *fakeConfig) MyID() protocol.DeviceID { return c.myID }
+func (c *fakeConfig) MyID() protocol.DeviceID { return c.id }
 func (c *fakeConfig) ConfigPath() string      { return c.path }
+func (c *fakeConfig) Save() error             { return nil }
+
 func (c *fakeConfig) Device(id protocol.DeviceID) (config.DeviceConfiguration, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	d, _, ok := c.cfg.Device(id)
-	return d, ok
+	dev, _, ok := c.cfg.Device(id)
+	return dev, ok
 }
+
+func (c *fakeConfig) DeviceList() []config.DeviceConfiguration {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return slices.Clone(c.cfg.Devices)
+}
+
 func (c *fakeConfig) Modify(fn config.ModifyFunction) (config.Waiter, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	fn(&c.cfg)
 	return noWait{}, nil
 }
-func (c *fakeConfig) Save() error { c.saves++; return nil }
 
-type harness struct {
-	ev      *events
-	svc     *Service
-	cfg     *fakeConfig
-	mode    *fakeMode
-	cores   []*fakeCore
-	nodes   []*fakeNode
-	pairers []*fakePairer
-	setNode []node.Node
-	pin     string
-	cancel  context.CancelFunc
+func (c *fakeConfig) RemoveDevice(id protocol.DeviceID) (config.Waiter, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.cfg.Devices = slices.DeleteFunc(c.cfg.Devices, func(d config.DeviceConfiguration) bool { return d.DeviceID == id })
+	return noWait{}, nil
 }
 
-func newHarness(t *testing.T, pin string, enabled bool) *harness {
+type fakeMode struct {
+	mu sync.Mutex
+	on bool
+}
+
+func (m *fakeMode) Enabled() (bool, error) { m.mu.Lock(); defer m.mu.Unlock(); return m.on, nil }
+func (m *fakeMode) Enable() error          { m.mu.Lock(); defer m.mu.Unlock(); m.on = true; return nil }
+func (m *fakeMode) Disable() error         { m.mu.Lock(); defer m.mu.Unlock(); m.on = false; return nil }
+
+// fakeNet connects fake nodes by sync address.
+type fakeNet struct {
+	mu    sync.Mutex
+	nodes map[string]*fakeNode
+}
+
+type fakeNode struct {
+	net      *fakeNet
+	syncAddr string
+	msgAddr  string
+
+	mu        sync.Mutex
+	pair      *pipeListener
+	handler   func(node.Message)
+	messaging bool
+	sent      []string
+	closed    bool
+}
+
+func (n *fakeNode) SyncAddress() string    { return n.syncAddr }
+func (n *fakeNode) MessageAddress() string { return n.msgAddr }
+func (n *fakeNode) Announce() error        { return nil }
+func (n *fakeNode) AnnouncePair() error    { return nil }
+
+func (n *fakeNode) Dial(context.Context, string) (net.Conn, error) {
+	return nil, errors.New("not implemented")
+}
+func (n *fakeNode) Listen() (net.Listener, error) { return nil, errors.New("not implemented") }
+
+func (n *fakeNode) ListenPair() (net.Listener, error) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	n.pair = &pipeListener{conns: make(chan net.Conn), done: make(chan struct{})}
+	return n.pair, nil
+}
+
+func (n *fakeNode) DialPair(_ context.Context, syncAddr string) (net.Conn, error) {
+	n.net.mu.Lock()
+	peer := n.net.nodes[syncAddr]
+	n.net.mu.Unlock()
+	if peer == nil {
+		return nil, errors.New("no path")
+	}
+	peer.mu.Lock()
+	lis := peer.pair
+	peer.mu.Unlock()
+	a, b := net.Pipe()
+	select {
+	case lis.conns <- b:
+		return a, nil
+	case <-lis.done:
+		return nil, errors.New("closed")
+	}
+}
+
+func (n *fakeNode) SendMessage(_ context.Context, to, text string) error {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	n.sent = append(n.sent, to+": "+text)
+	return nil
+}
+
+func (n *fakeNode) SetMessageHandler(h func(node.Message)) {
+	n.mu.Lock()
+	n.handler = h
+	n.mu.Unlock()
+}
+
+func (n *fakeNode) SetMessaging(on bool, _ string) {
+	n.mu.Lock()
+	n.messaging = on
+	n.mu.Unlock()
+}
+
+func (n *fakeNode) Close() error {
+	n.mu.Lock()
+	n.closed = true
+	n.mu.Unlock()
+	return nil
+}
+
+func (n *fakeNode) SharedInstanceEndpoint() string { return "127.0.0.1:37430" }
+func (n *fakeNode) SharedInstanceConnected() bool  { return true }
+
+type pipeListener struct {
+	conns chan net.Conn
+	done  chan struct{}
+	once  sync.Once
+}
+
+func (l *pipeListener) Accept() (net.Conn, error) {
+	select {
+	case c := <-l.conns:
+		return c, nil
+	case <-l.done:
+		return nil, net.ErrClosed
+	}
+}
+func (l *pipeListener) Close() error   { l.once.Do(func() { close(l.done) }); return nil }
+func (l *pipeListener) Addr() net.Addr { return &net.UnixAddr{Name: "pair"} }
+
+type harness struct {
+	t    *testing.T
+	svc  *Service
+	cfg  *fakeConfig
+	mode *fakeMode
+	node *fakeNode
+
+	mu   sync.Mutex
+	gate connections.DeviceGate
+}
+
+func (h *harness) allow(id protocol.DeviceID, name string) error {
+	h.mu.Lock()
+	g := h.gate
+	h.mu.Unlock()
+	if g == nil {
+		return nil
+	}
+	return g(id, name)
+}
+
+// start runs a service with Ratspeak mode on and waits for its node.
+func start(t *testing.T, fn *fakeNet, n byte, modeOn bool) *harness {
 	t.Helper()
-	myID, _ := protocol.DeviceIDFromString("AIR6LPZ7K4PTTUXQSMUUCPQ5YWOEDFIIQJUG7772YQXXR5YD6AWQ")
-	ev := &events{}
-	h := &harness{ev: ev, pin: pin, mode: &fakeMode{ev: ev, enabled: enabled}}
-	h.cfg = &fakeConfig{path: filepath.Join(t.TempDir(), "config.xml"), myID: myID}
-	h.cfg.cfg.Devices = []config.DeviceConfiguration{{DeviceID: myID, Name: "laptop"}}
+	h := &harness{t: t, mode: &fakeMode{on: modeOn}}
+	h.cfg = &fakeConfig{path: filepath.Join(t.TempDir(), "config.xml"), id: protocol.DeviceID{n}}
+	h.cfg.cfg.Devices = []config.DeviceConfiguration{{DeviceID: h.cfg.id, Name: fmt.Sprintf("device-%d", n)}}
+	h.node = &fakeNode{
+		net:      fn,
+		syncAddr: strings.Repeat(fmt.Sprintf("%02x", n), 16),
+		msgAddr:  strings.Repeat(fmt.Sprintf("%02x", n+0x80), 16),
+	}
+	fn.mu.Lock()
+	fn.nodes[h.node.syncAddr] = h.node
+	fn.mu.Unlock()
+
 	h.svc = newService(h.cfg, h.mode, nil)
 	h.svc.deps = deps{
-		dialCore: func(context.Context) (core, error) {
-			c := newFakeCore(ev, h.pin)
-			c.recent = []coreclient.InboundMessage{{From: peer, Hash: "m1"}}
-			h.cores = append(h.cores, c)
-			ev.add("core dial")
-			return c, nil
-		},
-		startNode: func(_ context.Context, cfg node.NodeConfig) (node.Node, error) {
-			n := &fakeNode{ev: ev, cfg: cfg}
-			h.nodes = append(h.nodes, n)
-			ev.add("node start")
-			return n, nil
-		},
-		setNode: func(n node.Node) {
-			h.setNode = append(h.setNode, n)
-			if n == nil {
-				if len(h.pairers) > 0 && h.pairers[len(h.pairers)-1].ctx.Err() != nil {
-					ev.add("pairing cancelled")
-				}
-				ev.add("set node nil")
-			} else {
-				ev.add("set node")
+		startNode: func(cfg node.NodeConfig) (node.Node, error) {
+			if cfg.IdentityPath != filepath.Join(filepath.Dir(h.cfg.path), IdentityFileName) {
+				t.Errorf("identity path %q", cfg.IdentityPath)
 			}
+			return h.node, nil
 		},
-		newPairing: func(cfg pairing.Config) (pairer, error) {
-			p := &fakePairer{ev: ev, cfg: cfg}
-			h.pairers = append(h.pairers, p)
-			return p, nil
+		setNode: func(node.Node) {},
+		setGate: func(g connections.DeviceGate) {
+			h.mu.Lock()
+			h.gate = g
+			h.mu.Unlock()
 		},
-		now: time.Now,
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	h.cancel = cancel
-	h.svc.runCtx = ctx
-	t.Cleanup(cancel)
+	done := make(chan struct{})
+	go func() {
+		_ = h.svc.Serve(ctx)
+		close(done)
+	}()
+	t.Cleanup(func() {
+		cancel()
+		<-done
+	})
+	h.wait(func() bool {
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		return h.gate != nil
+	})
+	if modeOn {
+		h.wait(func() bool { return h.svc.Status().SyncAddress != "" })
+	}
 	return h
 }
 
-// waitFor waits until the pairing goroutines have logged their stop.
-func (h *harness) waitFor(t *testing.T, s string) {
-	t.Helper()
+func (h *harness) wait(cond func() bool) {
+	h.t.Helper()
 	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
-		h.ev.mu.Lock()
-		found := slices.Contains(h.ev.log, s)
-		h.ev.mu.Unlock()
-		if found {
-			return
+	for !cond() {
+		if time.Now().After(deadline) {
+			h.t.Fatal("timed out")
 		}
-		time.Sleep(time.Millisecond)
-	}
-	t.Fatalf("no %q in %v", s, h.ev.log)
-}
-
-func TestSetModePINFlow(t *testing.T) {
-	h := newHarness(t, "4321", false)
-	ctx := context.Background()
-
-	// No PIN: refused, mode stays off, nothing started.
-	err := h.svc.SetMode(ctx, true, nil)
-	var pe *api.RatspeakPINError
-	if !errors.As(err, &pe) || pe.Wrong {
-		t.Fatalf("no PIN: %v", err)
-	}
-	if h.mode.enabled || len(h.nodes) != 0 || len(h.pairers) != 0 {
-		t.Fatal("started without the PIN")
-	}
-
-	// Wrong PIN: refused again, Core asked once more.
-	if err := h.svc.SetMode(ctx, true, []byte("0000")); !errors.As(err, &pe) || !pe.Wrong {
-		t.Fatalf("wrong PIN: %v", err)
-	}
-	if calls := h.cores[0].calls; calls != 2 {
-		t.Fatalf("derive calls = %d", calls)
-	}
-
-	// Right PIN: key written, node started without a deriver, mode on,
-	// pairing started and caught up.
-	h.ev.take()
-	if err := h.svc.SetMode(ctx, true, []byte("4321")); err != nil {
-		t.Fatal(err)
-	}
-	if got := h.ev.take(); !slices.Equal(got, []string{"node start", "set node", "mode on", "pairing start"}) {
-		t.Fatalf("start order: %v", got)
-	}
-	n := h.nodes[0]
-	if n.cfg.Deriver != nil || n.cfg.IdentityPath != h.svc.keyPath || n.cfg.IdentityLabel != ratspeak.IdentityLabel(h.cfg.myID.String()) {
-		t.Fatalf("node config: %+v", n.cfg)
-	}
-	if src, ok, _ := storedIdentity(h.svc.keyPath); !ok || src != node.IdentityDerived {
-		t.Fatal("derived key not stored")
-	}
-	p := h.pairers[0]
-	if p.cfg.DeviceID != h.cfg.myID.String() || p.cfg.SyncAddress != n.SyncAddress() || p.cfg.DeviceName != "laptop" ||
-		p.cfg.ConfigDir != filepath.Dir(h.cfg.path) || p.cfg.Client != h.cores[0] {
-		t.Fatalf("pairing config: %+v", p.cfg)
-	}
-	if len(p.caught) != 1 || p.caught[0].Hash != "m1" {
-		t.Fatalf("catch-up: %+v", p.caught)
-	}
-
-	st := h.svc.Status()
-	want := api.RatspeakStatus{
-		Enabled: true, CoreReachable: true, SharedInstanceReachable: true,
-		PrimaryAddress: "cd", DisplayName: "Node A", SyncAddress: n.SyncAddress(),
-		IdentitySource: api.RatspeakIdentityDerived, SignatureCheck: api.RatspeakSignatureNotReported,
-	}
-	if st != want {
-		t.Fatalf("status:\n got %+v\nwant %+v", st, want)
-	}
-
-	// Off: reverse order.
-	if err := h.svc.SetMode(ctx, false, nil); err != nil {
-		t.Fatal(err)
-	}
-	h.waitFor(t, "pairing stop")
-	got := slices.DeleteFunc(h.ev.take(), func(e string) bool { return e == "pairing stop" })
-	if !slices.Equal(got, []string{"mode off", "pairing cancelled", "set node nil", "node close", "core close"}) {
-		t.Fatalf("stop order: %v", got)
-	}
-	if st := h.svc.Status(); st.Enabled || st.SyncAddress != "" || st.IdentitySource != "" {
-		t.Fatalf("status after off: %+v", st)
+		time.Sleep(5 * time.Millisecond)
 	}
 }
 
-func TestReconcileSeededMode(t *testing.T) {
-	// Mode turned on before the first start (install script). The loop
-	// asks Core without a PIN once and then waits for the user.
-	h := newHarness(t, "4321", true)
-	ctx := context.Background()
+func (h *harness) sent() []string {
+	h.node.mu.Lock()
+	defer h.node.mu.Unlock()
+	out := h.node.sent
+	h.node.sent = nil
+	return out
+}
 
-	if _, retry := h.svc.reconcile(ctx); retry {
-		t.Fatal("retry while waiting for the PIN")
-	}
+// fromOwner delivers a verified message from the owner.
+func (h *harness) fromOwner(id, text string) {
+	h.node.mu.Lock()
+	handler := h.node.handler
+	h.node.mu.Unlock()
+	handler(node.Message{ID: id, From: ownerAddr, FromKey: ownerKey, Verified: true, Text: text})
+}
+
+func newNet() *fakeNet { return &fakeNet{nodes: make(map[string]*fakeNode)} }
+
+func TestModeAndStatus(t *testing.T) {
+	h := start(t, newNet(), 1, false)
 	st := h.svc.Status()
-	if !st.PINRequired || st.Enabled != true || st.SyncAddress != "" || st.Error != "Enter this identity's PIN" {
-		t.Fatalf("status: %+v", st)
+	if st.Enabled || st.SyncAddress != "" || st.ID != "" || st.Owner.Enabled {
+		t.Fatalf("%+v", st)
 	}
-	h.svc.reconcile(ctx)
-	if calls := h.cores[0].calls; calls != 1 {
-		t.Fatalf("Core asked for the key %d times without a PIN", calls)
+	if _, err := h.svc.SetPairing(true); !errors.Is(err, api.ErrRatspeakUnavailable) {
+		t.Fatalf("pairing while off: %v", err)
+	}
+	if err := h.svc.SetOwnerLock(true, ""); !errors.Is(err, api.ErrRatspeakUnavailable) {
+		t.Fatalf("lock while off: %v", err)
 	}
 
-	if err := h.svc.SetMode(ctx, true, []byte("4321")); err != nil {
+	if err := h.svc.SetMode(context.Background(), true); err != nil {
 		t.Fatal(err)
 	}
-	if st := h.svc.Status(); st.PINRequired || st.SyncAddress == "" {
-		t.Fatalf("status after PIN: %+v", st)
+	st = h.svc.Status()
+	want := ratspeak.FormatID(h.cfg.id.String(), h.node.syncAddr)
+	if !st.Enabled || st.SyncAddress != h.node.syncAddr || st.ID != want || !st.SharedInstanceReachable {
+		t.Fatalf("%+v", st)
+	}
+	if st.Owner.MessageAddress != h.node.msgAddr || st.Pairing.Open {
+		t.Fatalf("%+v", st)
 	}
 
-	// Core restarts: pairing moves to the new connection, the node stays.
-	h.ev.take()
-	h.cores[0].Close()
-	done, retry := h.svc.reconcile(ctx)
-	if retry || done == nil {
-		t.Fatal("reconnect failed")
+	if err := h.svc.SetMode(context.Background(), false); err != nil {
+		t.Fatal(err)
 	}
-	h.waitFor(t, "pairing stop")
-	if len(h.nodes) != 1 || len(h.pairers) != 2 || h.pairers[1].cfg.Client != h.cores[1] {
-		t.Fatalf("after reconnect: nodes=%d pairers=%d", len(h.nodes), len(h.pairers))
+	if st := h.svc.Status(); st.Enabled || st.SyncAddress != "" || !h.node.closed {
+		t.Fatalf("%+v", st)
 	}
-	for _, e := range h.ev.take() {
-		if e == "node close" || e == "set node nil" {
-			t.Fatalf("node restarted on Core reconnect: %s", e)
+}
+
+func TestAddDeviceByID(t *testing.T) {
+	h := start(t, newNet(), 1, true)
+	peer := protocol.DeviceID{9}
+	addr := strings.Repeat("09", 16)
+
+	dev, err := h.svc.AddDevice(context.Background(), ratspeak.FormatID(peer.String(), addr), "Server", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if dev.Paired || dev.DeviceID != peer.String() || dev.SyncAddress != addr {
+		t.Fatalf("%+v", dev)
+	}
+	got, ok := h.cfg.Device(peer)
+	if !ok || got.Name != "Server" || len(got.Addresses) != 1 || got.Addresses[0] != "rat://"+addr || got.Introducer || got.AutoAcceptFolders {
+		t.Fatalf("%+v", got)
+	}
+
+	for _, bad := range []string{"nonsense", peer.String(), ratspeak.FormatID(h.cfg.id.String(), addr), "AAAAAAA@" + addr} {
+		if _, err := h.svc.AddDevice(context.Background(), bad, "", ""); !errors.Is(err, api.ErrRatspeakBadRequest) {
+			t.Errorf("%q: %v", bad, err)
 		}
 	}
 }
 
-func TestReconcileFallbackNoPIN(t *testing.T) {
-	// An unprotected identity on a Core without derive_child_identity.
-	h := newHarness(t, "", true)
-	h.svc.deps.dialCore = func(context.Context) (core, error) {
-		c := newFakeCore(h.ev, "")
-		c.unsupported = true
-		h.cores = append(h.cores, c)
-		return c, nil
-	}
-	if _, retry := h.svc.reconcile(context.Background()); retry {
-		t.Fatal("retry")
-	}
-	if st := h.svc.Status(); st.IdentitySource != api.RatspeakIdentityFallback || st.SyncAddress == "" {
-		t.Fatalf("status: %+v", st)
-	}
-	if _, err := os.Stat(h.svc.keyPath + sourceSuffix); !os.IsNotExist(err) {
-		t.Fatal("marker written for a fallback key")
-	}
-}
+func TestPairWithCode(t *testing.T) {
+	fn := newNet()
+	a := start(t, fn, 1, true)
+	b := start(t, fn, 2, true)
 
-func TestBackendWhenOff(t *testing.T) {
-	h := newHarness(t, "", false)
-	ctx := context.Background()
-	if _, err := h.svc.RequestPair(ctx, peer, "x"); !errors.Is(err, api.ErrRatspeakUnavailable) {
-		t.Fatalf("pair: %v", err)
-	}
-	if err := h.svc.Approve(ctx, "r", "ABCDEF"); !errors.Is(err, api.ErrRatspeakUnavailable) {
-		t.Fatalf("approve: %v", err)
-	}
-	if h.svc.Pending() != nil || h.svc.Paired() != nil {
-		t.Fatal("lists while off")
+	if _, err := a.svc.AddDevice(context.Background(), b.svc.Status().ID, "", "K7Q2M9"); !errors.Is(err, api.ErrRatspeakBadRequest) {
+		t.Fatalf("pairing while closed: %v", err)
 	}
 
-	h.svc.runCtx = nil
-	if err := h.svc.SetMode(ctx, true, nil); !errors.Is(err, api.ErrRatspeakUnavailable) {
-		t.Fatalf("not serving: %v", err)
+	st, err := b.svc.SetPairing(true)
+	if err != nil || !st.Open || len(st.Code) != 6 {
+		t.Fatalf("%+v %v", st, err)
 	}
-}
-
-func TestBackendPairing(t *testing.T) {
-	h := newHarness(t, "", false)
-	ctx := context.Background()
-	if err := h.svc.SetMode(ctx, true, nil); err != nil {
+	if got := b.svc.Status().Pairing; got.Code != st.Code {
+		t.Fatalf("%+v", got)
+	}
+	dev, err := a.svc.AddDevice(context.Background(), b.svc.Status().ID, "", st.Code)
+	if err != nil {
 		t.Fatal(err)
 	}
-	p := h.pairers[0]
-	other, _ := protocol.DeviceIDFromString("GYRZZQB-IRNPV4Z-T7TC52W-EQYJ3TT-FDQW6MW-DFLMU42-SSSU6EM-FBK2VAY")
-	p.pending = []pairing.Request{{ID: "r1", Direction: pairing.Incoming, SignatureUnverified: true}}
-	p.paired = []pairing.PairedDevice{{DeviceID: other.String(), Name: "desktop"}}
+	if !dev.Paired || dev.DeviceID != b.cfg.id.String() || dev.Name != "device-2" {
+		t.Fatalf("%+v", dev)
+	}
+	onA, ok := a.cfg.Device(b.cfg.id)
+	if !ok || onA.Addresses[0] != "rat://"+b.node.syncAddr || onA.Name != "device-2" {
+		t.Fatalf("%+v", onA)
+	}
+	b.wait(func() bool { _, ok := b.cfg.Device(a.cfg.id); return ok })
+	onB, _ := b.cfg.Device(a.cfg.id)
+	if onB.Addresses[0] != "rat://"+a.node.syncAddr || onB.Name != "device-1" {
+		t.Fatalf("%+v", onB)
+	}
+	if b.svc.Status().Pairing.Open {
+		t.Fatal("pairing still open")
+	}
 
-	if err := p.cfg.AddDevice(other.String(), "desktop", "rat://"+strings.Repeat("EF", 16)); err != nil {
+	// The right code for a different device ID adds nobody.
+	c := start(t, fn, 3, true)
+	st, _ = c.svc.SetPairing(true)
+	wrongID := ratspeak.FormatID(protocol.DeviceID{7}.String(), c.node.syncAddr)
+	if _, err := a.svc.AddDevice(context.Background(), wrongID, "", st.Code); !errors.Is(err, api.ErrRatspeakBadRequest) {
+		t.Fatalf("got %v", err)
+	}
+	if _, ok := a.cfg.Device(protocol.DeviceID{7}); ok {
+		t.Fatal("added the wrong device")
+	}
+	if _, ok := c.cfg.Device(a.cfg.id); ok {
+		t.Fatal("the other side added us")
+	}
+}
+
+func TestOwnerLock(t *testing.T) {
+	h := start(t, newNet(), 1, true)
+	old, fresh := protocol.DeviceID{5}, protocol.DeviceID{6}
+	h.cfg.cfg.Devices = append(h.cfg.cfg.Devices, config.DeviceConfiguration{DeviceID: old, Name: "Old"})
+
+	if err := h.allow(fresh, "Phone"); err != nil {
+		t.Fatalf("held with the lock off: %v", err)
+	}
+	if err := h.svc.SetOwnerLock(true, "not hex"); err == nil {
+		t.Fatal("accepted a bad owner address")
+	}
+	if err := h.svc.SetOwnerLock(true, ownerAddr); err != nil {
 		t.Fatal(err)
 	}
-	if h.cfg.saves != 1 {
-		t.Fatal("config not saved")
+	st := h.svc.Status().Owner
+	if !st.Enabled || st.Address != ownerAddr || st.Verified || st.Approved != 1 || st.ClaimCode != "" {
+		t.Fatalf("%+v", st)
 	}
-	if err := p.cfg.AddDevice(h.cfg.myID.String(), "me", "rat://"+strings.Repeat("ef", 16)); err == nil {
-		t.Fatal("added own device")
-	}
-	if err := p.cfg.AddDevice(other.String(), "desktop", "tcp://1.2.3.4"); err == nil {
-		t.Fatal("added a non-rat address")
+	if !h.node.messaging {
+		t.Fatal("message address not announced")
 	}
 
-	if got := h.svc.Pending(); len(got) != 1 || got[0].Direction != api.RatspeakIncoming || got[0].SignatureValid != nil {
-		t.Fatalf("pending: %+v", got)
+	// Devices that were there stay; a new one waits for the owner.
+	if err := h.allow(old, "Old"); err != nil {
+		t.Fatal(err)
 	}
-	if got := h.svc.Paired(); len(got) != 1 || got[0].SyncAddress != strings.Repeat("ef", 16) {
-		t.Fatalf("paired: %+v", got)
+	h.cfg.cfg.Devices = append(h.cfg.cfg.Devices, config.DeviceConfiguration{DeviceID: fresh, Name: "Phone"})
+	if err := h.allow(fresh, "Phone"); err == nil {
+		t.Fatal("new device not held")
 	}
-	if err := h.svc.Approve(ctx, "r1", "ABCDEF"); !errors.Is(err, api.ErrRatspeakBadRequest) {
-		t.Fatalf("approve: %v", err)
+	var sent []string
+	h.wait(func() bool { sent = append(sent, h.sent()...); return len(sent) == 1 })
+	waiting := h.svc.Status().Owner.Waiting
+	if len(waiting) != 1 || waiting[0].DeviceID != fresh.String() {
+		t.Fatalf("%+v", waiting)
 	}
-	if err := h.svc.Deny("r1"); !errors.Is(err, api.ErrRatspeakNotFound) {
-		t.Fatalf("deny: %v", err)
+	if !strings.HasPrefix(sent[0], ownerAddr+": device-1 wants to add Phone (") || !strings.Contains(sent[0], waiting[0].Code[:3]+" "+waiting[0].Code[3:]) {
+		t.Fatalf("request: %q", sent[0])
+	}
+
+	// Turning things off locally is refused once there is an owner.
+	if err := h.svc.SetOwnerLock(false, ""); !errors.Is(err, api.ErrRatspeakForbidden) {
+		t.Fatalf("got %v", err)
+	}
+	if err := h.svc.SetMode(context.Background(), false); !errors.Is(err, api.ErrRatspeakForbidden) {
+		t.Fatalf("got %v", err)
+	}
+
+	h.fromOwner("m1", waiting[0].Code)
+	if err := h.allow(fresh, "Phone"); err != nil {
+		t.Fatalf("still held after approval: %v", err)
+	}
+	if st := h.svc.Status().Owner; !st.Verified || st.Approved != 2 || len(st.Waiting) != 0 {
+		t.Fatalf("%+v", st)
+	}
+
+	h.fromOwner("m2", "/revoke phone")
+	if _, ok := h.cfg.Device(fresh); ok {
+		t.Fatal("revoked device still in the configuration")
+	}
+	if err := h.allow(fresh, "Phone"); err == nil {
+		t.Fatal("revoked device allowed")
+	}
+
+	h.fromOwner("m3", "/unlock")
+	if st := h.svc.Status().Owner; st.Enabled {
+		t.Fatalf("%+v", st)
+	}
+	if err := h.allow(fresh, "Phone"); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.svc.SetMode(context.Background(), false); err != nil {
+		t.Fatal(err)
 	}
 }
 
-type fakeAPI struct {
-	ev *events
-	mu sync.Mutex
-	b  api.RatspeakBackend
-}
+func TestClaimFromStatus(t *testing.T) {
+	h := start(t, newNet(), 1, true)
+	if err := h.svc.SetOwnerLock(true, ""); err != nil {
+		t.Fatal(err)
+	}
+	st := h.svc.Status().Owner
+	if len(st.ClaimCode) != 6 || st.ClaimCodeExpires == "" || st.Address != "" {
+		t.Fatalf("%+v", st)
+	}
+	h.fromOwner("c1", st.ClaimCode)
+	if st := h.svc.Status().Owner; st.Address != ownerAddr || !st.Verified || st.ClaimCode != "" {
+		t.Fatalf("%+v", st)
+	}
 
-func (a *fakeAPI) SetRatspeakBackend(b api.RatspeakBackend) {
-	a.mu.Lock()
-	a.b = b
-	a.mu.Unlock()
-	if b == nil {
-		a.ev.add("backend nil")
-	} else {
-		a.ev.add("backend set")
+	// Without an owner the lock can be turned off locally.
+	h2 := start(t, newNet(), 2, true)
+	_ = h2.svc.SetOwnerLock(true, "")
+	if err := h2.svc.SetOwnerLock(false, ""); err != nil {
+		t.Fatal(err)
 	}
 }
 
-func TestServe(t *testing.T) {
-	h := newHarness(t, "", true)
-	fa := &fakeAPI{ev: h.ev}
-	h.svc.api = fa
-	h.svc.runCtx = nil
+func TestUnreadableLockHoldsEverything(t *testing.T) {
+	fn := newNet()
+	h := &harness{t: t, mode: &fakeMode{}}
+	h.cfg = &fakeConfig{path: filepath.Join(t.TempDir(), "config.xml"), id: protocol.DeviceID{1}}
+	if err := os.WriteFile(filepath.Join(filepath.Dir(h.cfg.path), OwnerFileName), []byte("{broken"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	h.svc = newService(h.cfg, h.mode, nil)
+	h.svc.deps = deps{
+		startNode: func(node.NodeConfig) (node.Node, error) { return &fakeNode{net: fn}, nil },
+		setNode:   func(node.Node) {},
+		setGate: func(g connections.DeviceGate) {
+			h.mu.Lock()
+			h.gate = g
+			h.mu.Unlock()
+		},
+	}
 	ctx, cancel := context.WithCancel(context.Background())
-	errc := make(chan error, 1)
-	go func() { errc <- h.svc.Serve(ctx) }()
-
-	h.waitFor(t, "pairing start")
-	if got := h.ev.take(); !slices.Equal(got, []string{"backend set", "core dial", "node start", "set node", "pairing start"}) {
-		t.Fatalf("start: %v", got)
+	done := make(chan struct{})
+	go func() {
+		_ = h.svc.Serve(ctx)
+		close(done)
+	}()
+	h.wait(func() bool {
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		return h.gate != nil
+	})
+	if err := h.allow(protocol.DeviceID{5}, "Old"); err == nil {
+		t.Fatal("allowed with an unreadable lock")
 	}
-
+	if st := h.svc.Status().Owner; !st.Enabled || st.Error == "" {
+		t.Fatalf("%+v", st)
+	}
 	cancel()
-	if err := <-errc; !errors.Is(err, context.Canceled) {
-		t.Fatalf("serve: %v", err)
-	}
-	got := slices.DeleteFunc(h.ev.take(), func(e string) bool { return e == "pairing stop" })
-	if !slices.Equal(got, []string{"backend nil", "pairing cancelled", "set node nil", "node close", "core close"}) {
-		t.Fatalf("stop: %v", got)
-	}
-	if err := h.svc.SetMode(context.Background(), true, nil); !errors.Is(err, api.ErrRatspeakUnavailable) {
-		t.Fatalf("SetMode after Serve: %v", err)
-	}
+	<-done
 }

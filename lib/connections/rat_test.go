@@ -15,6 +15,7 @@ import (
 
 	"github.com/syncthing/syncthing/lib/config"
 	"github.com/syncthing/syncthing/lib/protocol"
+	"github.com/syncthing/syncthing/lib/ratspeak/node"
 )
 
 type fakeRatNode struct{}
@@ -26,6 +27,17 @@ func (fakeRatNode) Dial(context.Context, string) (net.Conn, error) {
 func (fakeRatNode) Listen() (net.Listener, error) { return nil, errors.New("not implemented") }
 func (fakeRatNode) Announce() error               { return nil }
 func (fakeRatNode) Close() error                  { return nil }
+func (fakeRatNode) DialPair(context.Context, string) (net.Conn, error) {
+	return nil, errors.New("not implemented")
+}
+func (fakeRatNode) ListenPair() (net.Listener, error) { return nil, errors.New("not implemented") }
+func (fakeRatNode) AnnouncePair() error               { return nil }
+func (fakeRatNode) MessageAddress() string            { return "ffeeddccbbaa99887766554433221100" }
+func (fakeRatNode) SendMessage(context.Context, string, string) error {
+	return errors.New("not implemented")
+}
+func (fakeRatNode) SetMessageHandler(func(node.Message)) {}
+func (fakeRatNode) SetMessaging(bool, string)            {}
 
 func TestRatListenAddressIsCanonical(t *testing.T) {
 	for _, addr := range []string{RatListenAddress, "rat:"} {
@@ -105,5 +117,27 @@ func TestRatConnType(t *testing.T) {
 	}
 	if connTypeRatClient.Transport() != "rat" {
 		t.Fatal("bad transport name")
+	}
+}
+
+func TestDeviceGate(t *testing.T) {
+	t.Cleanup(func() { SetDeviceGate(nil) })
+	id := protocol.DeviceID{1}
+	if err := checkDeviceGate(id, "a"); err != nil {
+		t.Fatal(err)
+	}
+	held := errors.New("held")
+	SetDeviceGate(func(got protocol.DeviceID, name string) error {
+		if got != id || name != "a" {
+			t.Errorf("gate called with %v %q", got, name)
+		}
+		return held
+	})
+	if err := checkDeviceGate(id, "a"); !errors.Is(err, held) {
+		t.Fatalf("got %v", err)
+	}
+	SetDeviceGate(nil)
+	if err := checkDeviceGate(id, "a"); err != nil {
+		t.Fatal(err)
 	}
 }

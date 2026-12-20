@@ -7,56 +7,22 @@
 package node
 
 import (
-	"context"
 	"crypto/rand"
 	"errors"
 	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
-
-	"github.com/syncthing/syncthing/lib/ratspeak"
 )
 
 // PrivateKeyLen is the size of a Reticulum private key: X25519 private key
 // followed by the Ed25519 private seed.
 const PrivateKeyLen = 64
 
-// IdentitySource says where the sync identity came from.
-type IdentitySource string
-
-const (
-	IdentityDerived  IdentitySource = "derived"
-	IdentityFallback IdentitySource = "fallback"
-)
-
-// loadKey returns the sync identity private key. It asks the deriver first;
-// when there is no deriver or the deriver reports ErrUnsupported it uses the
-// random key stored at path, creating it if needed. Other deriver errors are
-// returned so that a transient Core failure does not silently switch the
-// device to a different sync address.
-func loadKey(ctx context.Context, d ratspeak.ChildDeriver, label, path string) ([]byte, IdentitySource, error) {
-	if d != nil {
-		key, err := d.DeriveChildIdentity(ctx, label)
-		switch {
-		case err == nil:
-			if len(key) != PrivateKeyLen {
-				return nil, "", fmt.Errorf("ratspeak: derived key has %d bytes, want %d", len(key), PrivateKeyLen)
-			}
-			return key, IdentityDerived, nil
-		case !errors.Is(err, ratspeak.ErrUnsupported):
-			return nil, "", fmt.Errorf("ratspeak: derive child identity: %w", err)
-		}
-	}
-	key, err := loadOrCreateKeyFile(path)
-	if err != nil {
-		return nil, "", err
-	}
-	return key, IdentityFallback, nil
-}
-
-// loadOrCreateKeyFile reads a 64-byte raw key (the format Reticulum uses for
-// identity files) or creates one with mode 0600.
+// loadOrCreateKeyFile reads the device's Ratspeak identity, a 64-byte raw key
+// (the format Reticulum uses for identity files), or creates a random one
+// with mode 0600. The identity is used for nothing but sync, so it does not
+// link the device to any other Ratspeak identity.
 func loadOrCreateKeyFile(path string) ([]byte, error) {
 	if path == "" {
 		return nil, errors.New("ratspeak: no identity path configured")

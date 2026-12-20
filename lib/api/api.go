@@ -288,8 +288,10 @@ func (s *service) Serve(ctx context.Context) error {
 	restMux.HandlerFunc(http.MethodGet, "/rest/system/log", s.getSystemLog)                   // [since]
 	restMux.HandlerFunc(http.MethodGet, "/rest/system/log.txt", s.getSystemLogTxt)            // [since]
 	restMux.HandlerFunc(http.MethodGet, "/rest/ratspeak/status", s.getRatspeakStatus)         // -
-	restMux.HandlerFunc(http.MethodGet, "/rest/ratspeak/pending", s.getRatspeakPending)       // -
-	restMux.HandlerFunc(http.MethodGet, "/rest/ratspeak/paired", s.getRatspeakPaired)         // -
+	restMux.HandlerFunc(http.MethodPost, "/rest/ratspeak/mode", s.postRatspeakMode)           // <body>
+	restMux.HandlerFunc(http.MethodPost, "/rest/ratspeak/device", s.postRatspeakDevice)       // <body>
+	restMux.HandlerFunc(http.MethodPost, "/rest/ratspeak/pairing", s.postRatspeakPairing)     // <body>
+	restMux.HandlerFunc(http.MethodPost, "/rest/ratspeak/owner", s.postRatspeakOwner)         // <body>
 
 	// The POST handlers
 	restMux.HandlerFunc(http.MethodPost, "/rest/db/prio", s.postDBPrio)                          // folder file
@@ -308,10 +310,6 @@ func (s *service) Serve(ctx context.Context) error {
 	restMux.HandlerFunc(http.MethodPost, "/rest/system/pause", s.makeDevicePauseHandler(true))   // [device]
 	restMux.HandlerFunc(http.MethodPost, "/rest/system/resume", s.makeDevicePauseHandler(false)) // [device]
 	restMux.HandlerFunc(http.MethodPost, "/rest/system/loglevels", s.postSystemDebug)            // [enable] [disable]
-	restMux.HandlerFunc(http.MethodPost, "/rest/ratspeak/mode", s.postRatspeakMode)              // <body>
-	restMux.HandlerFunc(http.MethodPost, "/rest/ratspeak/pair", s.postRatspeakPair)              // <body>
-	restMux.HandlerFunc(http.MethodPost, "/rest/ratspeak/approve", s.postRatspeakApprove)        // <body>
-	restMux.HandlerFunc(http.MethodPost, "/rest/ratspeak/deny", s.postRatspeakDeny)              // <body>
 
 	// The DELETE handlers
 	restMux.HandlerFunc(http.MethodDelete, "/rest/cluster/pending/devices", s.deletePendingDevices) // device

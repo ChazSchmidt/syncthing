@@ -22,24 +22,19 @@ angular.module('syncthing.core')
             loaded: false,
             available: false,
             unavailableReason: '',
-            status: {},
-            pending: [],
-            paired: [],
+            status: { pairing: {}, owner: { waiting: [] } },
             enabled: false,     // checkbox model, follows status.enabled
             modeBusy: false,
             modeError: '',
-            // One-time PIN entry. The PIN is sent once and cleared from
-            // the form right away; it is never stored.
-            pin: { needed: false, value: '', error: '', triesLeft: null },
-            showAdvanced: false,
-            add: { address: '', name: '' },
+            add: { id: '', name: '', code: '' },
             addBusy: false,
             addError: '',
-            addSent: false,
-            codes: {},          // request ID -> code typed by the user
-            busy: {},           // request ID -> true while a call is in flight
-            errors: {},         // request ID -> last error text
-            listError: ''
+            added: null,        // the last device added, for the result line
+            pairBusy: false,
+            pairError: '',
+            owner: { address: '' },
+            ownerBusy: false,
+            ownerError: ''
         };
         $scope.ratspeak = rs;
 
@@ -56,57 +51,28 @@ angular.module('syncthing.core')
             return 'Request failed';
         }
 
-        function fetchStatus() {
+        function setStatus(data) {
+            var st = data || {};
+            st.pairing = st.pairing || {};
+            st.owner = st.owner || {};
+            st.owner.waiting = st.owner.waiting || [];
+            rs.status = st;
+            if (!rs.modeBusy) {
+                rs.enabled = !!st.enabled;
+            }
+        }
+
+        function refresh() {
             return $http.get(urlbase + '/ratspeak/status').then(function (response) {
                 rs.loaded = true;
                 rs.available = true;
                 rs.unavailableReason = '';
-                rs.status = response.data || {};
-                if (!rs.modeBusy) {
-                    rs.enabled = !!rs.status.enabled;
-                }
-                // Mode is on but waiting for the PIN (for example after a
-                // restart with the mode already on).
-                if (rs.status.pinRequired && !rs.modeBusy) {
-                    rs.pin.needed = true;
-                    rs.pin.triesLeft = typeof rs.status.triesLeft === 'number' ? rs.status.triesLeft : null;
-                }
+                setStatus(response.data);
             }, function (response) {
                 rs.loaded = true;
                 rs.available = false;
                 rs.unavailableReason = errorText(response);
             });
-        }
-
-        function fetchLists() {
-            if (!rs.available) {
-                return;
-            }
-            $http.get(urlbase + '/ratspeak/pending').then(function (response) {
-                rs.pending = response.data || [];
-                rs.listError = '';
-                // Forget input state for requests that are gone.
-                var ids = {};
-                rs.pending.forEach(function (req) { ids[req.id] = true; });
-                [rs.codes, rs.busy, rs.errors].forEach(function (m) {
-                    Object.keys(m).forEach(function (id) {
-                        if (!ids[id]) {
-                            delete m[id];
-                        }
-                    });
-                });
-            }, function (response) {
-                rs.listError = errorText(response);
-            });
-            $http.get(urlbase + '/ratspeak/paired').then(function (response) {
-                rs.paired = response.data || [];
-            }, function (response) {
-                rs.listError = errorText(response);
-            });
-        }
-
-        function refresh() {
-            return fetchStatus().then(fetchLists);
         }
 
         // gen invalidates in-flight polls when the modal is closed and
@@ -128,13 +94,8 @@ angular.module('syncthing.core')
             poll(gen);
         }
 
-        function resetPIN() {
-            rs.pin = { needed: false, value: '', error: '', triesLeft: null };
-        }
-
         function stop() {
             open = false;
-            rs.pin.value = '';
             gen++;
             $timeout.cancel(timer);
             timer = null;
@@ -163,69 +124,41 @@ angular.module('syncthing.core')
             return 'qr/?text=' + encodeURIComponent(text || '');
         };
 
-        function setMode(want, pin) {
-            var body = { enabled: want };
-            if (want && pin) {
-                body.passcode = pin;
-            }
-            rs.modeBusy = true;
-            rs.modeError = '';
-            $http.post(urlbase + '/ratspeak/mode', body).then(function (response) {
-                rs.status = response.data || rs.status;
-                rs.enabled = !!rs.status.enabled;
-                resetPIN();
-            }, function (response) {
-                var d = response && response.data;
-                if (want && d && typeof d === 'object' && d.pinRequired) {
-                    // Core needs the identity's PIN, or refused the one given.
-                    rs.pin.needed = true;
-                    rs.pin.error = d.wrongPIN ? (d.error || '') : '';
-                    rs.pin.triesLeft = typeof d.triesLeft === 'number' ? d.triesLeft : null;
-                } else {
-                    rs.modeError = errorText(response);
-                }
-                rs.enabled = !!rs.status.enabled;
-            })['finally'](function () {
-                delete body.passcode;
-                rs.modeBusy = false;
-            });
-        }
+        // Codes are shown as two groups of three.
+        $scope.ratspeakFormatCode = function (code) {
+            code = code || '';
+            return code.length === 6 ? code.substring(0, 3) + ' ' + code.substring(3) : code;
+        };
 
         $scope.ratspeakSetMode = function () {
-            if (!rs.enabled) {
-                resetPIN();
-            }
-            setMode(rs.enabled, '');
-        };
-
-        $scope.ratspeakSubmitPIN = function () {
-            var pin = rs.pin.value;
-            rs.pin.value = '';
-            if (!pin) {
-                return;
-            }
-            setMode(true, pin);
-        };
-
-        $scope.ratspeakCancelPIN = function () {
-            resetPIN();
-            rs.enabled = !!rs.status.enabled;
+            var want = rs.enabled;
+            rs.modeBusy = true;
+            rs.modeError = '';
+            $http.post(urlbase + '/ratspeak/mode', { enabled: want }).then(function (response) {
+                rs.modeBusy = false;
+                setStatus(response.data);
+            }, function (response) {
+                rs.modeBusy = false;
+                rs.modeError = errorText(response);
+                refresh();
+            });
         };
 
         $scope.ratspeakAddDevice = function (form) {
             rs.addBusy = true;
             rs.addError = '';
-            rs.addSent = false;
-            $http.post(urlbase + '/ratspeak/pair', {
-                address: rs.add.address,
-                name: rs.add.name
-            }).then(function () {
-                rs.add = { address: '', name: '' };
-                rs.addSent = true;
+            rs.added = null;
+            $http.post(urlbase + '/ratspeak/device', {
+                id: rs.add.id,
+                name: rs.add.name,
+                code: rs.add.code
+            }).then(function (response) {
+                rs.added = response.data || {};
+                rs.add = { id: '', name: '', code: '' };
                 if (form) {
                     form.$setPristine();
                 }
-                fetchLists();
+                refresh();
             }, function (response) {
                 rs.addError = errorText(response);
             })['finally'](function () {
@@ -233,45 +166,31 @@ angular.module('syncthing.core')
             });
         };
 
-        $scope.ratspeakApprove = function (req) {
-            rs.busy[req.id] = true;
-            delete rs.errors[req.id];
-            $http.post(urlbase + '/ratspeak/approve', {
-                id: req.id,
-                code: rs.codes[req.id] || ''
-            }).then(function () {
-                delete rs.codes[req.id];
-                fetchLists();
+        $scope.ratspeakSetPairing = function (want) {
+            rs.pairBusy = true;
+            rs.pairError = '';
+            $http.post(urlbase + '/ratspeak/pairing', { open: want }).then(function (response) {
+                rs.status.pairing = response.data || {};
             }, function (response) {
-                rs.errors[req.id] = errorText(response);
-                fetchLists(); // attempts left or request cancelled
+                rs.pairError = errorText(response);
             })['finally'](function () {
-                delete rs.busy[req.id];
+                rs.pairBusy = false;
             });
         };
 
-        $scope.ratspeakDeny = function (req) {
-            rs.busy[req.id] = true;
-            delete rs.errors[req.id];
-            $http.post(urlbase + '/ratspeak/deny', { id: req.id }).then(function () {
-                fetchLists();
+        $scope.ratspeakSetOwnerLock = function (want) {
+            rs.ownerBusy = true;
+            rs.ownerError = '';
+            $http.post(urlbase + '/ratspeak/owner', {
+                enabled: want,
+                owner: want ? rs.owner.address : ''
+            }).then(function (response) {
+                rs.owner.address = '';
+                setStatus(response.data);
             }, function (response) {
-                rs.errors[req.id] = errorText(response);
+                rs.ownerError = errorText(response);
             })['finally'](function () {
-                delete rs.busy[req.id];
+                rs.ownerBusy = false;
             });
-        };
-
-        $scope.ratspeakCodeValid = function (req) {
-            var code = (rs.codes[req.id] || '').replace(/[\s-]/g, '');
-            return code.length === 6;
-        };
-
-        $scope.ratspeakIncoming = function () {
-            return rs.pending.filter(function (req) { return req.direction === 'incoming'; });
-        };
-
-        $scope.ratspeakOutgoing = function () {
-            return rs.pending.filter(function (req) { return req.direction !== 'incoming'; });
         };
     });

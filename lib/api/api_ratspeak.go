@@ -7,7 +7,6 @@
 package api
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -15,111 +14,93 @@ import (
 	"regexp"
 	"strings"
 	"sync"
-	"unicode"
-	"unicode/utf8"
-)
-
-// Identity sources reported in RatspeakStatus.IdentitySource.
-const (
-	RatspeakIdentityDerived  = "derived"  // child identity derived by Core
-	RatspeakIdentityFallback = "fallback" // random identity stored in the config dir
-)
-
-// Signature check values reported in RatspeakStatus.SignatureCheck.
-const (
-	RatspeakSignatureReported    = "reported"     // Core reports signature validity
-	RatspeakSignatureNotReported = "not_reported" // Core does not; requests are unverified
-)
-
-// Request directions reported in RatspeakRequest.Direction.
-const (
-	RatspeakIncoming = "incoming" // a peer asked to pair with us; needs a code
-	RatspeakOutgoing = "outgoing" // we asked a peer; waiting for its ack
 )
 
 // Errors a RatspeakBackend can wrap (with %w) to select the HTTP status
 // code. Any other error is reported as 500.
 var (
-	ErrRatspeakBadRequest  = errors.New("bad request")            // 400, e.g. wrong or expired code
-	ErrRatspeakNotFound    = errors.New("not found")              // 404, unknown request ID
+	ErrRatspeakBadRequest  = errors.New("bad request")            // 400, e.g. wrong code
+	ErrRatspeakForbidden   = errors.New("forbidden")              // 403, only the owner can do this
 	ErrRatspeakUnavailable = errors.New("ratspeak not available") // 503, e.g. Core unreachable
 )
 
 // RatspeakStatus is returned by GET /rest/ratspeak/status.
 type RatspeakStatus struct {
 	Enabled                 bool   `json:"enabled"`
-	CoreReachable           bool   `json:"coreReachable"`
 	SharedInstanceReachable bool   `json:"sharedInstanceReachable"`
-	PrimaryAddress          string `json:"primaryAddress"`
-	DisplayName             string `json:"displayName,omitempty"`
-	SyncAddress             string `json:"syncAddress"`
-	IdentitySource          string `json:"identitySource"` // RatspeakIdentityDerived, RatspeakIdentityFallback or ""
-	SignatureCheck          string `json:"signatureCheck,omitempty"`
-	// PINRequired is set when mode is on but the sync identity could not
-	// be derived because Core needs the identity's PIN. Send it once with
-	// POST /rest/ratspeak/mode.
-	PINRequired bool   `json:"pinRequired,omitempty"`
-	TriesLeft   *int   `json:"triesLeft,omitempty"`
-	Error       string `json:"error,omitempty"`
+	SharedInstance          string `json:"sharedInstance,omitempty"`
+	// SyncAddress is this device's Ratspeak address for sync.
+	SyncAddress string `json:"syncAddress"`
+	// ID is this device's Ratspeak ID, "<device ID>@<sync address>". It is
+	// what another device needs to add this one.
+	ID      string          `json:"id"`
+	Pairing RatspeakPairing `json:"pairing"`
+	Owner   RatspeakOwner   `json:"owner"`
+	Error   string          `json:"error,omitempty"`
 }
 
-// RatspeakPINError is returned by SetMode when Core needs the identity's
-// PIN to derive the sync identity, or refused the PIN given. The API sends
-// it as a 400 with a JSON body.
-type RatspeakPINError struct {
-	Message string `json:"error"`
-	// Wrong is true when a PIN was given and Core refused it.
-	Wrong bool `json:"wrongPIN,omitempty"`
-	// TriesLeft is set when Core reports how many wrong PINs remain
-	// before it erases the identity.
-	TriesLeft   *int `json:"triesLeft,omitempty"`
-	PINRequired bool `json:"pinRequired"` // always true; lets clients tell this error apart
+// RatspeakPairing is the state of code pairing on this device. Times are
+// RFC 3339 strings.
+type RatspeakPairing struct {
+	Open      bool   `json:"open"`
+	Code      string `json:"code,omitempty"`
+	Expires   string `json:"expires,omitempty"`
+	TriesLeft int    `json:"triesLeft,omitempty"`
 }
 
-func (e *RatspeakPINError) Error() string { return e.Message }
-
-// Is makes errors.Is(err, ErrRatspeakBadRequest) true.
-func (e *RatspeakPINError) Is(target error) bool { return target == ErrRatspeakBadRequest }
-
-// RatspeakRequest is a pending pairing request, in either direction.
-// Times are RFC 3339 strings; empty when unknown.
-type RatspeakRequest struct {
-	ID           string `json:"id"`
-	Direction    string `json:"direction"` // RatspeakIncoming or RatspeakOutgoing
-	PeerAddress  string `json:"peerAddress"`
-	PeerName     string `json:"peerName"`
-	DeviceID     string `json:"deviceID,omitempty"`
-	Created      string `json:"created,omitempty"`
-	Expires      string `json:"expires,omitempty"`
-	AttemptsLeft int    `json:"attemptsLeft,omitempty"`
-	// SignatureValid is nil when Core does not report whether the
-	// message signature was valid.
-	SignatureValid *bool `json:"signatureValid"`
+// RatspeakOwner is the state of the owner lock.
+type RatspeakOwner struct {
+	Enabled bool `json:"enabled"`
+	// Address is the owner's Ratspeak address; empty while the lock waits
+	// to be claimed.
+	Address string `json:"address,omitempty"`
+	// Verified is true once a signed message from the owner has arrived.
+	Verified bool `json:"verified"`
+	// MessageAddress is where this device receives Ratspeak messages. The
+	// owner sends the claim code, approvals and commands to it.
+	MessageAddress string `json:"messageAddress,omitempty"`
+	// ClaimCode is shown while the lock waits for an owner.
+	ClaimCode        string            `json:"claimCode,omitempty"`
+	ClaimCodeExpires string            `json:"claimCodeExpires,omitempty"`
+	Approved         int               `json:"approved"`
+	Waiting          []RatspeakWaiting `json:"waiting"`
+	Error            string            `json:"error,omitempty"`
 }
 
-// RatspeakPairedDevice is a device paired through Ratspeak.
-type RatspeakPairedDevice struct {
+// RatspeakWaiting is a device held until the owner approves it.
+type RatspeakWaiting struct {
+	DeviceID string `json:"deviceID"`
+	Name     string `json:"name"`
+	Code     string `json:"code"`
+	Created  string `json:"created"`
+	Expires  string `json:"expires"`
+	// Sent is true once the request has reached the network.
+	Sent bool `json:"sent"`
+}
+
+// RatspeakDevice is a device added through Ratspeak.
+type RatspeakDevice struct {
 	DeviceID    string `json:"deviceID"`
 	Name        string `json:"name"`
-	PeerAddress string `json:"peerAddress"`
-	SyncAddress string `json:"syncAddress,omitempty"`
-	Paired      string `json:"paired,omitempty"` // RFC 3339
+	SyncAddress string `json:"syncAddress"`
+	// Paired is true when both devices added each other with a code. When
+	// false, the other device still has to accept this one.
+	Paired bool `json:"paired"`
 }
 
-// RatspeakBackend is what the API needs from Ratspeak mode. The pairing
-// methods mirror pairing.Service (lib/ratspeak/pairing); an adapter maps
-// its types to the ones above.
+// RatspeakBackend is what the API needs from the Ratspeak service.
 type RatspeakBackend interface {
 	Status() RatspeakStatus
-	// SetMode turns Ratspeak mode on or off. passcode is the identity's
-	// PIN, or empty. It is used for one derivation and never stored; the
-	// caller clears it after the call.
-	SetMode(ctx context.Context, enabled bool, passcode []byte) error
-	RequestPair(ctx context.Context, peerAddress, peerName string) (RatspeakRequest, error)
-	Pending() []RatspeakRequest
-	Approve(ctx context.Context, reqID, code string) error
-	Deny(reqID string) error
-	Paired() []RatspeakPairedDevice
+	// SetMode turns Ratspeak mode on or off.
+	SetMode(ctx context.Context, enabled bool) error
+	// AddDevice adds the device with the given Ratspeak ID. With a code it
+	// pairs: the other device, which shows the code, adds this one too.
+	AddDevice(ctx context.Context, ratspeakID, name, code string) (RatspeakDevice, error)
+	// SetPairing opens pairing with a new code, or closes it.
+	SetPairing(open bool) (RatspeakPairing, error)
+	// SetOwnerLock turns the owner lock on, optionally naming the owner,
+	// or off. Turning it off works only while it has no owner.
+	SetOwnerLock(enabled bool, owner string) error
 }
 
 // ratspeakHolder is embedded in service so the backend can be set after
@@ -142,22 +123,22 @@ func (h *ratspeakHolder) ratspeak(w http.ResponseWriter) RatspeakBackend {
 	b := h.ratspeakBackend
 	h.ratspeakMut.RUnlock()
 	if b == nil {
-		http.Error(w, "Ratspeak mode is not available in this instance", http.StatusServiceUnavailable)
+		http.Error(w, "Ratspeak is not available in this instance", http.StatusServiceUnavailable)
 	}
 	return b
 }
 
 const (
 	maxRatspeakRequestSize = 16 << 10
-	maxRatspeakNameRunes   = 64
 	maxRatspeakIDLen       = 128
-	maxRatspeakPasscodeLen = 1024
+	maxRatspeakNameLen     = 256
 )
 
 var (
 	ratspeakAddressRe = regexp.MustCompile(`^[0-9a-f]{32}$`)
-	// Crockford base32 alphabet: digits and letters without I, L, O, U.
-	ratspeakCodeRe = regexp.MustCompile(`^[0-9A-HJKMNP-TV-Z]{6}$`)
+	ratspeakIDRe      = regexp.MustCompile(`^[A-Z2-7-]{1,80}@[0-9a-f]{32}$`)
+	// Six characters from the code alphabet: no I, L, O or 0.
+	ratspeakCodeRe = regexp.MustCompile(`^[1-9A-HJKMNP-Z]{6}$`)
 )
 
 func (s *service) getRatspeakStatus(w http.ResponseWriter, _ *http.Request) {
@@ -165,7 +146,11 @@ func (s *service) getRatspeakStatus(w http.ResponseWriter, _ *http.Request) {
 	if b == nil {
 		return
 	}
-	sendJSON(w, b.Status())
+	st := b.Status()
+	if st.Owner.Waiting == nil {
+		st.Owner.Waiting = []RatspeakWaiting{}
+	}
+	sendJSON(w, st)
 }
 
 func (s *service) postRatspeakMode(w http.ResponseWriter, r *http.Request) {
@@ -174,10 +159,8 @@ func (s *service) postRatspeakMode(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		Enabled  *bool          `json:"enabled"`
-		Passcode ratspeakSecret `json:"passcode"`
+		Enabled *bool `json:"enabled"`
 	}
-	defer func() { clear(req.Passcode) }()
 	if !decodeRatspeakRequest(w, r, &req) {
 		return
 	}
@@ -185,101 +168,21 @@ func (s *service) postRatspeakMode(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "missing field: enabled", http.StatusBadRequest)
 		return
 	}
-	if len(req.Passcode) > maxRatspeakPasscodeLen {
-		http.Error(w, "passcode too long", http.StatusBadRequest)
-		return
-	}
-	var passcode []byte
-	if *req.Enabled {
-		passcode = req.Passcode
-	}
-	if err := b.SetMode(r.Context(), *req.Enabled, passcode); err != nil {
-		var pinErr *RatspeakPINError
-		if errors.As(err, &pinErr) {
-			pe := *pinErr
-			pe.PINRequired = true
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(http.StatusBadRequest)
-			_ = json.NewEncoder(w).Encode(pe)
-			return
-		}
+	if err := b.SetMode(r.Context(), *req.Enabled); err != nil {
 		ratspeakError(w, err)
 		return
 	}
-	sendJSON(w, b.Status())
+	s.getRatspeakStatus(w, r)
 }
 
-// ratspeakSecret is a JSON string kept as bytes so that it can be cleared
-// after use. Strings with escapes pass through a Go string, which cannot be
-// cleared; a PIN rarely has any.
-type ratspeakSecret []byte
-
-func (p *ratspeakSecret) UnmarshalJSON(b []byte) error {
-	if bytes.Equal(b, []byte("null")) {
-		*p = nil
-		return nil
-	}
-	if len(b) >= 2 && b[0] == '"' && b[len(b)-1] == '"' && bytes.IndexByte(b, '\\') < 0 {
-		*p = append((*p)[:0], b[1:len(b)-1]...)
-		return nil
-	}
-	var s string
-	if err := json.Unmarshal(b, &s); err != nil {
-		return err
-	}
-	*p = []byte(s)
-	return nil
-}
-
-func (s *service) postRatspeakPair(w http.ResponseWriter, r *http.Request) {
-	b := s.ratspeak(w)
-	if b == nil {
-		return
-	}
-	var req struct {
-		Address string `json:"address"`
-		Name    string `json:"name"`
-	}
-	if !decodeRatspeakRequest(w, r, &req) {
-		return
-	}
-	addr, ok := normalizeRatspeakAddress(req.Address)
-	if !ok {
-		http.Error(w, "invalid Ratspeak address: expected 32 hex characters", http.StatusBadRequest)
-		return
-	}
-	name, ok := normalizeRatspeakName(req.Name)
-	if !ok {
-		http.Error(w, "invalid name: expected 1 to 64 printable characters", http.StatusBadRequest)
-		return
-	}
-	pr, err := b.RequestPair(r.Context(), addr, name)
-	if err != nil {
-		ratspeakError(w, err)
-		return
-	}
-	sendJSON(w, pr)
-}
-
-func (s *service) getRatspeakPending(w http.ResponseWriter, _ *http.Request) {
-	b := s.ratspeak(w)
-	if b == nil {
-		return
-	}
-	reqs := b.Pending()
-	if reqs == nil {
-		reqs = []RatspeakRequest{}
-	}
-	sendJSON(w, reqs)
-}
-
-func (s *service) postRatspeakApprove(w http.ResponseWriter, r *http.Request) {
+func (s *service) postRatspeakDevice(w http.ResponseWriter, r *http.Request) {
 	b := s.ratspeak(w)
 	if b == nil {
 		return
 	}
 	var req struct {
 		ID   string `json:"id"`
+		Name string `json:"name"`
 		Code string `json:"code"`
 	}
 	if !decodeRatspeakRequest(w, r, &req) {
@@ -287,54 +190,80 @@ func (s *service) postRatspeakApprove(w http.ResponseWriter, r *http.Request) {
 	}
 	id, ok := normalizeRatspeakID(req.ID)
 	if !ok {
-		http.Error(w, "invalid request id", http.StatusBadRequest)
+		http.Error(w, "invalid Ratspeak ID: expected <device ID>@<32 hex characters>", http.StatusBadRequest)
 		return
 	}
-	code, ok := normalizeRatspeakCode(req.Code)
-	if !ok {
-		http.Error(w, "invalid code: expected 6 characters", http.StatusBadRequest)
+	if len(req.Name) > maxRatspeakNameLen {
+		http.Error(w, "name too long", http.StatusBadRequest)
 		return
 	}
-	if err := b.Approve(r.Context(), id, code); err != nil {
+	code := ""
+	if strings.TrimSpace(req.Code) != "" {
+		if code, ok = normalizeRatspeakCode(req.Code); !ok {
+			http.Error(w, "invalid code: expected 6 characters", http.StatusBadRequest)
+			return
+		}
+	}
+	dev, err := b.AddDevice(r.Context(), id, strings.TrimSpace(req.Name), code)
+	if err != nil {
 		ratspeakError(w, err)
 		return
 	}
-	sendJSON(w, map[string]bool{"ok": true})
+	sendJSON(w, dev)
 }
 
-func (s *service) postRatspeakDeny(w http.ResponseWriter, r *http.Request) {
+func (s *service) postRatspeakPairing(w http.ResponseWriter, r *http.Request) {
 	b := s.ratspeak(w)
 	if b == nil {
 		return
 	}
 	var req struct {
-		ID string `json:"id"`
+		Open *bool `json:"open"`
 	}
 	if !decodeRatspeakRequest(w, r, &req) {
 		return
 	}
-	id, ok := normalizeRatspeakID(req.ID)
-	if !ok {
-		http.Error(w, "invalid request id", http.StatusBadRequest)
+	if req.Open == nil {
+		http.Error(w, "missing field: open", http.StatusBadRequest)
 		return
 	}
-	if err := b.Deny(id); err != nil {
+	st, err := b.SetPairing(*req.Open)
+	if err != nil {
 		ratspeakError(w, err)
 		return
 	}
-	sendJSON(w, map[string]bool{"ok": true})
+	sendJSON(w, st)
 }
 
-func (s *service) getRatspeakPaired(w http.ResponseWriter, _ *http.Request) {
+func (s *service) postRatspeakOwner(w http.ResponseWriter, r *http.Request) {
 	b := s.ratspeak(w)
 	if b == nil {
 		return
 	}
-	devs := b.Paired()
-	if devs == nil {
-		devs = []RatspeakPairedDevice{}
+	var req struct {
+		Enabled *bool  `json:"enabled"`
+		Owner   string `json:"owner"`
 	}
-	sendJSON(w, devs)
+	if !decodeRatspeakRequest(w, r, &req) {
+		return
+	}
+	if req.Enabled == nil {
+		http.Error(w, "missing field: enabled", http.StatusBadRequest)
+		return
+	}
+	owner := ""
+	if strings.TrimSpace(req.Owner) != "" {
+		var ok bool
+		if owner, ok = normalizeRatspeakAddress(req.Owner); !ok {
+			http.Error(w, "invalid owner address: expected 32 hex characters", http.StatusBadRequest)
+			return
+		}
+	}
+	if err := b.SetOwnerLock(*req.Enabled, owner); err != nil {
+		ratspeakError(w, err)
+		return
+	}
+	s.getRatspeakStatus(w, r)
 }
 
 func decodeRatspeakRequest(w http.ResponseWriter, r *http.Request, to any) bool {
@@ -350,8 +279,8 @@ func ratspeakError(w http.ResponseWriter, err error) {
 	switch {
 	case errors.Is(err, ErrRatspeakBadRequest):
 		code = http.StatusBadRequest
-	case errors.Is(err, ErrRatspeakNotFound):
-		code = http.StatusNotFound
+	case errors.Is(err, ErrRatspeakForbidden):
+		code = http.StatusForbidden
 	case errors.Is(err, ErrRatspeakUnavailable):
 		code = http.StatusServiceUnavailable
 	}
@@ -368,45 +297,29 @@ func normalizeRatspeakAddress(s string) (string, bool) {
 	return s, ratspeakAddressRe.MatchString(s)
 }
 
-func normalizeRatspeakName(s string) (string, bool) {
+// normalizeRatspeakID accepts "<device ID>@<sync address>" with either part
+// in any case and surrounding whitespace.
+func normalizeRatspeakID(s string) (string, bool) {
 	s = strings.TrimSpace(s)
-	if s == "" || !utf8.ValidString(s) || utf8.RuneCountInString(s) > maxRatspeakNameRunes {
+	if len(s) > maxRatspeakIDLen {
 		return "", false
 	}
-	for _, r := range s {
-		if !unicode.IsPrint(r) {
-			return "", false
-		}
+	dev, addr, ok := strings.Cut(s, "@")
+	if !ok {
+		return "", false
 	}
-	return s, true
+	s = strings.ToUpper(strings.TrimSpace(dev)) + "@" + strings.ToLower(strings.TrimSpace(addr))
+	return s, ratspeakIDRe.MatchString(s)
 }
 
-// normalizeRatspeakCode uppercases the code, drops spaces and dashes, and
-// maps the Crockford look-alikes I and L to 1 and O to 0.
+// normalizeRatspeakCode uppercases the code and drops spaces and dashes.
 func normalizeRatspeakCode(s string) (string, bool) {
-	s = strings.Map(func(r rune) rune {
+	s = strings.ToUpper(strings.Map(func(r rune) rune {
 		switch r {
 		case ' ', '-', '\t':
 			return -1
-		case 'I', 'i', 'L', 'l':
-			return '1'
-		case 'O', 'o':
-			return '0'
 		}
-		return unicode.ToUpper(r)
-	}, s)
+		return r
+	}, s))
 	return s, ratspeakCodeRe.MatchString(s)
-}
-
-func normalizeRatspeakID(s string) (string, bool) {
-	s = strings.TrimSpace(s)
-	if s == "" || len(s) > maxRatspeakIDLen {
-		return "", false
-	}
-	for _, r := range s {
-		if r < 0x21 || r > 0x7e {
-			return "", false
-		}
-	}
-	return s, true
 }

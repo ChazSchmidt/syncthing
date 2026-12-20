@@ -4,23 +4,21 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this file,
 // You can obtain one at https://mozilla.org/MPL/2.0/.
 
-// Package service runs Ratspeak mode inside Syncthing. While the mode is on
-// it keeps a connection to the local Ratspeak Core, the Reticulum node used
-// by rat:// connections, and the pairing service, and it serves the
+// Package service runs Ratspeak inside Syncthing: the Reticulum node used
+// by rat:// connections, code pairing, the owner lock, and the
 // /rest/ratspeak/ API.
 //
-// Start order: Core connection, sync identity, node, connections
-// (SetRatspeakNode), pairing. Teardown runs in reverse. When the Core
-// connection drops, pairing stops and starts again on a new connection; the
-// node stays up, as it talks to Core's shared Reticulum instance directly.
+// The only thing it needs from Ratspeak Core is the shared Reticulum
+// instance. It does not use Core's control channel or any Core identity.
 package service
 
 import (
 	"context"
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"log/slog"
-	"net/url"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -31,22 +29,23 @@ import (
 	"github.com/syncthing/syncthing/lib/connections"
 	"github.com/syncthing/syncthing/lib/protocol"
 	"github.com/syncthing/syncthing/lib/ratspeak"
-	"github.com/syncthing/syncthing/lib/ratspeak/coreclient"
 	"github.com/syncthing/syncthing/lib/ratspeak/mode"
 	"github.com/syncthing/syncthing/lib/ratspeak/node"
+	"github.com/syncthing/syncthing/lib/ratspeak/owner"
 	"github.com/syncthing/syncthing/lib/ratspeak/pairing"
 )
 
 const (
-	coreTimeout     = 30 * time.Second // one Core dial or call
+	// IdentityFileName holds the device's Ratspeak identity, next to
+	// config.xml.
+	IdentityFileName = "ratspeak-sync.identity"
+	// OwnerFileName holds the owner lock's state, next to config.xml.
+	OwnerFileName = "ratspeak-owner.json"
+
 	minRetry        = 5 * time.Second
 	maxRetry        = 2 * time.Minute
 	refreshInterval = time.Minute
-	// While the mode is off, Core is probed only while someone is
-	// looking at the status, and at most this often.
-	probeInterval = 15 * time.Second
-	statusWindow  = time.Minute
-	redialDelay   = time.Second
+	pairDialTimeout = 3 * time.Minute
 )
 
 // BackendSetter is the part of the API service that takes the backend.
@@ -59,7 +58,9 @@ type configWrapper interface {
 	MyID() protocol.DeviceID
 	ConfigPath() string
 	Device(id protocol.DeviceID) (config.DeviceConfiguration, bool)
+	DeviceList() []config.DeviceConfiguration
 	Modify(fn config.ModifyFunction) (config.Waiter, error)
+	RemoveDevice(id protocol.DeviceID) (config.Waiter, error)
 	Save() error
 }
 
@@ -69,27 +70,10 @@ type modeSwitch interface {
 	Disable() error
 }
 
-// core is a connection to Ratspeak Core.
-type core interface {
-	coreclient.Client
-	identityCore
-	RecentPayloadMessages(ctx context.Context) ([]coreclient.InboundMessage, error)
-	Done() <-chan struct{}
-}
-
-// pairer is the pairing service.
-type pairer interface {
-	pairing.Service
-	Start(ctx context.Context) error
-	CatchUp(ctx context.Context, msgs []coreclient.InboundMessage)
-}
-
 type deps struct {
-	dialCore   func(ctx context.Context) (core, error)
-	startNode  func(ctx context.Context, cfg node.NodeConfig) (node.Node, error)
-	setNode    func(node.Node)
-	newPairing func(cfg pairing.Config) (pairer, error)
-	now        func() time.Time
+	startNode func(cfg node.NodeConfig) (node.Node, error)
+	setNode   func(node.Node)
+	setGate   func(connections.DeviceGate)
 }
 
 // Service is a suture service. It is also the API's RatspeakBackend.
@@ -99,51 +83,30 @@ type Service struct {
 	api       BackendSetter
 	deps      deps
 	keyPath   string
-	configDir string
+	ownerPath string
 	kick      chan struct{}
 
-	opMu   sync.Mutex      // serializes start, stop and SetMode
-	runCtx context.Context // Serve's context; nil when not serving
+	opMu sync.Mutex // serializes start, stop and mode changes
 
-	mu            sync.Mutex // guards the fields below
-	core          core
-	node          node.Node
-	pairing       pairer
-	pairingStop   context.CancelFunc
-	source        node.IdentitySource
-	coreReachable bool
-	primary       string
-	displayName   string
-	pinErr        *api.RatspeakPINError
-	lastErr       string
-	lastProbe     time.Time
-	lastStatus    time.Time
+	mu       sync.Mutex // guards the fields below
+	node     node.Node
+	pairing  *pairing.Service
+	pairStop context.CancelFunc
+	lock     *owner.Lock
+	lockErr  error
+	lastErr  string
 }
 
 var _ api.RatspeakBackend = (*Service)(nil)
 
 // New returns the Ratspeak service for cfg. apiSvc may be nil when the GUI
-// is disabled. appVersion is sent to Core.
-func New(cfg config.Wrapper, apiSvc BackendSetter, appVersion string) *Service {
+// is disabled.
+func New(cfg config.Wrapper, apiSvc BackendSetter) *Service {
 	s := newService(cfg, mode.New(cfg), apiSvc)
 	s.deps = deps{
-		dialCore: func(ctx context.Context) (core, error) {
-			c, err := coreclient.Dial(ctx, coreclient.Options{AppVersion: appVersion})
-			if err != nil {
-				return nil, err
-			}
-			return c, nil
-		},
 		startNode: node.Start,
 		setNode:   connections.SetRatspeakNode,
-		newPairing: func(c pairing.Config) (pairer, error) {
-			p, err := pairing.New(c)
-			if err != nil {
-				return nil, err
-			}
-			return p, nil
-		},
-		now: time.Now,
+		setGate:   connections.SetDeviceGate,
 	}
 	return s
 }
@@ -155,7 +118,7 @@ func newService(cfg configWrapper, m modeSwitch, apiSvc BackendSetter) *Service 
 		mode:      m,
 		api:       apiSvc,
 		keyPath:   filepath.Join(dir, IdentityFileName),
-		configDir: dir,
+		ownerPath: filepath.Join(dir, OwnerFileName),
 		kick:      make(chan struct{}, 1),
 	}
 }
@@ -164,13 +127,38 @@ func (s *Service) String() string {
 	return fmt.Sprintf("ratspeak.Service@%p", s)
 }
 
-// Serve runs until ctx ends. It brings Ratspeak mode up when the saved mode
-// state says on, keeps it up across Core restarts, and tears it down on
-// exit.
+// Serve runs until ctx ends. It applies the owner lock, brings the node up
+// when the saved mode says on, keeps trying while Core is not running, and
+// tears everything down on exit.
 func (s *Service) Serve(ctx context.Context) error {
-	s.opMu.Lock()
-	s.runCtx = ctx
-	s.opMu.Unlock()
+	lock, err := owner.Open(owner.Config{
+		Path:         s.ownerPath,
+		Send:         s.sendMessage,
+		DeviceName:   s.deviceName,
+		Devices:      s.otherDevices,
+		RemoveDevice: s.removeDevice,
+		Rand:         rand.Reader,
+	})
+	s.mu.Lock()
+	s.lock, s.lockErr = lock, err
+	s.mu.Unlock()
+	if err != nil {
+		// The lock's state cannot be read, so it is not known which
+		// devices were approved. Hold them all until this is fixed.
+		slog.ErrorContext(ctx, "Ratspeak owner lock state is unreadable; holding all connections", "error", err)
+		s.deps.setGate(func(protocol.DeviceID, string) error { return err })
+	} else {
+		s.deps.setGate(func(id protocol.DeviceID, name string) error { return lock.Allow(id.String(), name) })
+	}
+
+	var wg sync.WaitGroup
+	if lock != nil {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_ = lock.Run(ctx)
+		}()
+	}
 	if s.api != nil {
 		s.api.SetRatspeakBackend(s)
 	}
@@ -180,19 +168,18 @@ func (s *Service) Serve(ctx context.Context) error {
 		}
 		s.opMu.Lock()
 		s.stopLocked()
-		s.closeCoreLocked()
-		s.runCtx = nil
 		s.opMu.Unlock()
+		wg.Wait()
+		s.deps.setGate(nil)
 	}()
 
 	refresh := time.NewTicker(refreshInterval)
 	defer refresh.Stop()
 	backoff := minRetry
 	for {
-		done, retry := s.reconcile(ctx)
-		var timer *time.Timer
 		var retryC <-chan time.Time
-		if retry {
+		var timer *time.Timer
+		if s.reconcile() {
 			timer = time.NewTimer(backoff)
 			retryC = timer.C
 			backoff = min(2*backoff, maxRetry)
@@ -204,12 +191,6 @@ func (s *Service) Serve(ctx context.Context) error {
 		case <-s.kick:
 		case <-retryC:
 		case <-refresh.C:
-		case <-done:
-			slog.InfoContext(ctx, "Ratspeak Core connection closed; reconnecting")
-			select {
-			case <-ctx.Done():
-			case <-time.After(redialDelay):
-			}
 		}
 		if timer != nil {
 			timer.Stop()
@@ -228,244 +209,92 @@ func (s *Service) wake() {
 }
 
 // reconcile brings the running state in line with the saved mode. It
-// returns the Core connection's Done channel, if any, and whether to try
-// again after a delay.
-func (s *Service) reconcile(ctx context.Context) (<-chan struct{}, bool) {
+// reports whether to try again after a delay.
+func (s *Service) reconcile() (retry bool) {
 	s.opMu.Lock()
 	defer s.opMu.Unlock()
-
-	enabled, err := s.mode.Enabled()
+	on, err := s.mode.Enabled()
 	if err != nil {
 		s.setErr(err)
-		return nil, true
+		return true
 	}
-	if !enabled {
+	if !on {
 		s.stopLocked()
-		s.closeCoreLocked()
-		if s.probeWanted() {
-			s.probeLocked(ctx)
-		}
-		return nil, false
+		s.setErr(nil)
+		return false
 	}
-
-	if err := s.ensureCoreLocked(ctx); err != nil {
+	if err := s.startLocked(); err != nil {
 		s.setErr(err)
-		return nil, true
-	}
-	done := s.core.Done()
-	if err := s.refreshIdentityLocked(ctx); err != nil {
-		s.setErr(err)
-		return done, true
-	}
-	if s.node == nil {
-		s.mu.Lock()
-		waitingForPIN := s.pinErr != nil
-		s.mu.Unlock()
-		if waitingForPIN {
-			// Only the user can supply the PIN; do not ask Core again.
-			return done, false
-		}
-		if err := s.startNodeLocked(ctx, nil); err != nil {
-			var pe *api.RatspeakPINError
-			if errors.As(err, &pe) {
-				slog.WarnContext(ctx, "Ratspeak mode needs the identity's PIN; enter it on the Ratspeak page")
-				return done, false
-			}
-			s.setErr(err)
-			return done, true
-		}
-	}
-	if s.pairing == nil {
-		if err := s.startPairingLocked(ctx); err != nil {
-			s.setErr(err)
-			return done, true
-		}
+		return true
 	}
 	s.setErr(nil)
-	return done, false
+	s.syncMessaging()
+	return false
 }
 
-// ensureCoreLocked connects to Core unless a live connection exists. A
-// closed connection takes pairing with it.
-func (s *Service) ensureCoreLocked(ctx context.Context) error {
-	if s.core != nil {
-		select {
-		case <-s.core.Done():
-			s.stopPairingLocked()
-			s.closeCoreLocked()
-		default:
-			return nil
-		}
-	}
-	dctx, cancel := context.WithTimeout(ctx, coreTimeout)
-	defer cancel()
-	c, err := s.deps.dialCore(dctx)
-	if err != nil {
-		s.mu.Lock()
-		s.coreReachable = false
-		s.mu.Unlock()
-		return fmt.Errorf("ratspeak: connect to Ratspeak Core: %w", err)
-	}
+// startLocked starts the node and pairing if they are not running. The
+// caller holds opMu.
+func (s *Service) startLocked() error {
 	s.mu.Lock()
-	s.core = c
-	s.coreReachable = true
+	running := s.node != nil
 	s.mu.Unlock()
-	return nil
-}
-
-func (s *Service) closeCoreLocked() {
-	s.mu.Lock()
-	c := s.core
-	s.core = nil
-	s.mu.Unlock()
-	if c != nil {
-		_ = c.Close()
+	if running {
+		return nil
 	}
-}
-
-// refreshIdentityLocked reads the active identity for the status page.
-func (s *Service) refreshIdentityLocked(ctx context.Context) error {
-	cctx, cancel := context.WithTimeout(ctx, coreTimeout)
-	defer cancel()
-	id, err := s.core.Identity(cctx)
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	n, err := s.deps.startNode(node.NodeConfig{IdentityPath: s.keyPath})
 	if err != nil {
-		return fmt.Errorf("ratspeak: read active identity: %w", err)
-	}
-	s.coreReachable = true
-	s.primary = strings.ToLower(id.LXMFAddress)
-	s.displayName = id.DisplayName
-	return nil
-}
-
-// startNodeLocked prepares the sync identity and starts the node. The node
-// always loads the key file; prepareIdentity has written it, or left it to
-// the node to create a fallback key.
-func (s *Service) startNodeLocked(ctx context.Context, passcode []byte) error {
-	label := ratspeak.IdentityLabel(s.cfg.MyID().String())
-	cctx, cancel := context.WithTimeout(ctx, coreTimeout)
-	src, err := prepareIdentity(cctx, s.core, label, passcode, s.keyPath)
-	cancel()
-	if err != nil {
-		var pe *api.RatspeakPINError
-		if errors.As(err, &pe) {
-			s.mu.Lock()
-			s.pinErr = pe
-			s.mu.Unlock()
-		}
 		return err
 	}
-	n, err := s.deps.startNode(ctx, node.NodeConfig{
-		IdentityPath:  s.keyPath,
-		IdentityLabel: label,
-	})
-	if err != nil {
-		return unavailable(fmt.Errorf("ratspeak: start node: %w", err))
-	}
-	s.deps.setNode(n)
-	s.mu.Lock()
-	s.node = n
-	s.source = src
-	s.pinErr = nil
-	s.mu.Unlock()
-	slog.InfoContext(ctx, "Ratspeak mode running", "syncAddress", n.SyncAddress(), "identity", string(src))
-	return nil
-}
-
-// startPairingLocked starts pairing on the current Core connection and
-// then catches up on pairing messages Core received while nothing was
-// subscribed.
-func (s *Service) startPairingLocked(ctx context.Context) error {
-	myID := s.cfg.MyID()
-	me, _ := s.cfg.Device(myID)
-	p, err := s.deps.newPairing(pairing.Config{
-		Client:      s.core,
-		DeviceID:    myID.String(),
-		SyncAddress: s.node.SyncAddress(),
-		DeviceName:  me.Name,
-		ConfigDir:   s.configDir,
-		AddDevice:   s.addDevice,
-		Logf: func(format string, args ...any) {
-			slog.Info(fmt.Sprintf(format, args...))
+	p := pairing.New(pairing.Config{
+		Self: func() pairing.Info {
+			return pairing.Info{DeviceID: s.cfg.MyID().String(), Name: s.deviceName(), SyncAddress: n.SyncAddress()}
 		},
+		AddDevice: func(i pairing.Info) error { return s.addDevice(i.DeviceID, i.Name, i.SyncAddress) },
 	})
+	lis, err := n.ListenPair()
 	if err != nil {
+		_ = n.Close()
 		return err
 	}
-	pctx, stop := context.WithCancel(s.runCtx)
-	if err := p.Start(pctx); err != nil {
-		stop()
-		return fmt.Errorf("ratspeak: start pairing: %w", err)
-	}
-
-	cctx, cancel := context.WithTimeout(ctx, coreTimeout)
-	msgs, err := s.core.RecentPayloadMessages(cctx)
-	cancel()
-	switch {
-	case err == nil:
-		p.CatchUp(pctx, msgs)
-	case errors.Is(err, ratspeak.ErrUnsupported):
-		slog.DebugContext(ctx, "Ratspeak Core has no message search; missed pairing messages are not recovered")
-	default:
-		slog.WarnContext(ctx, "Ratspeak: could not read recent pairing messages", "error", err)
-	}
+	pctx, stop := context.WithCancel(context.Background())
+	go func() {
+		_ = p.Serve(pctx, lis)
+		_ = lis.Close()
+	}()
+	n.SetMessageHandler(s.onMessage)
 
 	s.mu.Lock()
-	s.pairing = p
-	s.pairingStop = stop
+	s.node, s.pairing, s.pairStop = n, p, stop
 	s.mu.Unlock()
+	s.deps.setNode(n)
 	return nil
 }
 
-func (s *Service) stopPairingLocked() {
-	s.mu.Lock()
-	stop := s.pairingStop
-	s.pairing, s.pairingStop = nil, nil
-	s.mu.Unlock()
-	if stop != nil {
-		stop()
-	}
-}
-
-// stopLocked tears down pairing, then the node. The Core connection is
-// closed separately.
+// stopLocked stops pairing and the node. The caller holds opMu.
 func (s *Service) stopLocked() {
-	s.stopPairingLocked()
 	s.mu.Lock()
-	n := s.node
-	s.node = nil
-	s.source = ""
+	n, stop := s.node, s.pairStop
+	s.node, s.pairing, s.pairStop = nil, nil, nil
 	s.mu.Unlock()
-	if n != nil {
-		s.deps.setNode(nil)
-		if err := n.Close(); err != nil {
-			slog.Warn("Ratspeak: closing node", "error", err)
-		}
+	if n == nil {
+		return
+	}
+	stop()
+	s.deps.setNode(nil)
+	if err := n.Close(); err != nil {
+		slog.Debug("Ratspeak: closing node", "error", err)
 	}
 }
 
-// probeWanted reports whether the status page is open and Core has not
-// been probed recently.
-func (s *Service) probeWanted() bool {
+// syncMessaging announces the message address while the owner lock is on.
+func (s *Service) syncMessaging() {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	now := s.deps.now()
-	return now.Sub(s.lastStatus) < statusWindow && now.Sub(s.lastProbe) >= probeInterval
-}
-
-// probeLocked connects to Core once to fill in the status while the mode
-// is off.
-func (s *Service) probeLocked(ctx context.Context) {
-	s.mu.Lock()
-	s.lastProbe = s.deps.now()
+	n, lock := s.node, s.lock
 	s.mu.Unlock()
-	err := s.ensureCoreLocked(ctx)
-	if err == nil {
-		err = s.refreshIdentityLocked(ctx)
-		s.closeCoreLocked()
+	if n == nil || lock == nil {
+		return
 	}
-	s.setErr(err)
+	n.SetMessaging(lock.Status().Enabled, s.deviceName()+" (Syncthing)")
 }
 
 func (s *Service) setErr(err error) {
@@ -478,9 +307,68 @@ func (s *Service) setErr(err error) {
 	s.lastErr = err.Error()
 }
 
-// addDevice is pairing's AddDevice callback. A new device gets the rat://
-// address as its only address, with introducer and auto-accept off.
-func (s *Service) addDevice(deviceID, name, address string) error {
+func (s *Service) onMessage(m node.Message) {
+	s.mu.Lock()
+	lock := s.lock
+	s.mu.Unlock()
+	if lock == nil {
+		return
+	}
+	lock.Handle(owner.Message{ID: m.ID, From: m.From, FromKey: m.FromKey, Verified: m.Verified, Text: m.Text, Packed: m.Packed})
+}
+
+func (s *Service) sendMessage(ctx context.Context, to, text string) error {
+	s.mu.Lock()
+	n := s.node
+	s.mu.Unlock()
+	if n == nil {
+		return errors.New("ratspeak: not running")
+	}
+	return n.SendMessage(ctx, to, text)
+}
+
+func (s *Service) deviceName() string {
+	if dev, ok := s.cfg.Device(s.cfg.MyID()); ok && dev.Name != "" {
+		return dev.Name
+	}
+	if h, err := os.Hostname(); err == nil && h != "" {
+		return h
+	}
+	return s.cfg.MyID().Short().String()
+}
+
+func (s *Service) otherDevices() []owner.Device {
+	var out []owner.Device
+	for _, dev := range s.cfg.DeviceList() {
+		if dev.DeviceID != s.cfg.MyID() {
+			out = append(out, owner.Device{ID: dev.DeviceID.String(), Name: dev.Name})
+		}
+	}
+	return out
+}
+
+func (s *Service) removeDevice(deviceID string) error {
+	id, err := protocol.DeviceIDFromString(deviceID)
+	if err != nil {
+		return err
+	}
+	if id == s.cfg.MyID() {
+		return errors.New("ratspeak: refusing to remove this device")
+	}
+	if _, ok := s.cfg.Device(id); !ok {
+		return nil
+	}
+	w, err := s.cfg.RemoveDevice(id)
+	if err != nil {
+		return err
+	}
+	w.Wait()
+	return s.cfg.Save()
+}
+
+// addDevice adds a device reached at a sync address. A new device gets the
+// rat:// address as its only address, with introducer and auto-accept off.
+func (s *Service) addDevice(deviceID, name, syncAddr string) error {
 	id, err := protocol.DeviceIDFromString(deviceID)
 	if err != nil {
 		return err
@@ -488,15 +376,10 @@ func (s *Service) addDevice(deviceID, name, address string) error {
 	if id == s.cfg.MyID() {
 		return errors.New("ratspeak: refusing to add this device to itself")
 	}
-	u, err := url.Parse(address)
-	if err != nil {
+	if _, err := ratspeak.ParseDestinationHash(syncAddr); err != nil {
 		return err
 	}
-	hash, err := ratspeak.ParseSyncURL(u)
-	if err != nil {
-		return err
-	}
-	addr := ratspeak.SyncURL(hash)
+	addr := ratspeak.SyncURL(syncAddr)
 	w, err := s.cfg.Modify(func(cfg *config.Configuration) {
 		setRatDevice(cfg, id, name, addr)
 	})
@@ -538,173 +421,208 @@ func setRatDevice(cfg *config.Configuration, id protocol.DeviceID, name, addr st
 
 // Status implements api.RatspeakBackend.
 func (s *Service) Status() api.RatspeakStatus {
-	enabled, modeErr := s.mode.Enabled()
-
 	s.mu.Lock()
-	now := s.deps.now()
-	wakeForProbe := !enabled && now.Sub(s.lastStatus) >= statusWindow
-	s.lastStatus = now
-	st := api.RatspeakStatus{
-		Enabled:        enabled,
-		CoreReachable:  s.coreReachable,
-		PrimaryAddress: s.primary,
-		DisplayName:    s.displayName,
-		IdentitySource: string(s.source),
-		SignatureCheck: api.RatspeakSignatureNotReported,
-		Error:          s.lastErr,
+	n, p, lock, lockErr, lastErr := s.node, s.pairing, s.lock, s.lockErr, s.lastErr
+	s.mu.Unlock()
+
+	st := api.RatspeakStatus{Error: lastErr}
+	if on, err := s.mode.Enabled(); err != nil {
+		st.Error = err.Error()
+	} else {
+		st.Enabled = on
 	}
-	if s.core != nil {
-		select {
-		case <-s.core.Done():
-			st.CoreReachable = false
-		default:
-		}
-	}
-	if s.node != nil {
-		st.SyncAddress = s.node.SyncAddress()
-		st.SharedInstanceReachable = true
-		if info, ok := s.node.(node.Info); ok {
+	if n != nil {
+		st.SyncAddress = n.SyncAddress()
+		st.ID = ratspeak.FormatID(s.cfg.MyID().String(), n.SyncAddress())
+		st.Owner.MessageAddress = n.MessageAddress()
+		if info, ok := n.(node.Info); ok {
+			st.SharedInstance = info.SharedInstanceEndpoint()
 			st.SharedInstanceReachable = info.SharedInstanceConnected()
 		}
 	}
-	p := s.pairing
-	pinErr := s.pinErr
-	running := s.node != nil
-	s.mu.Unlock()
-
 	if p != nil {
-		ps := p.Status()
-		if ps.SignatureCheck == pairing.SignatureReported {
-			st.SignatureCheck = api.RatspeakSignatureReported
+		st.Pairing = pairingState(p.State())
+	}
+	switch {
+	case lockErr != nil:
+		st.Owner.Enabled = true
+		st.Owner.Error = lockErr.Error()
+	case lock != nil:
+		ls := lock.Status()
+		st.Owner.Enabled = ls.Enabled
+		st.Owner.Address = ls.Owner
+		st.Owner.Verified = ls.OwnerVerified
+		st.Owner.ClaimCode = ls.ClaimCode
+		st.Owner.ClaimCodeExpires = stamp(ls.ClaimCodeExpires)
+		st.Owner.Approved = ls.Approved
+		st.Owner.Error = ls.Error
+		for _, r := range ls.Waiting {
+			st.Owner.Waiting = append(st.Owner.Waiting, api.RatspeakWaiting{
+				DeviceID: r.DeviceID, Name: r.Name, Code: r.Code,
+				Created: stamp(r.Created), Expires: stamp(r.Expires), Sent: r.Sent,
+			})
 		}
-		if st.Error == "" {
-			st.Error = ps.LastError
-		}
-	}
-	if enabled && !running && pinErr != nil {
-		st.PINRequired = true
-		st.TriesLeft = pinErr.TriesLeft
-		st.Error = pinErr.Message
-	}
-	if modeErr != nil {
-		st.Error = modeErr.Error()
-	}
-	if wakeForProbe {
-		s.wake()
 	}
 	return st
 }
 
-// SetMode implements api.RatspeakBackend. Turning the mode on first sets up
-// the sync identity, so that a missing or wrong PIN leaves the mode off.
-func (s *Service) SetMode(ctx context.Context, enabled bool, passcode []byte) error {
+func pairingState(st pairing.State) api.RatspeakPairing {
+	return api.RatspeakPairing{Open: st.Open, Code: st.Code, Expires: stamp(st.Expires), TriesLeft: st.TriesLeft}
+}
+
+func stamp(t time.Time) string {
+	if t.IsZero() {
+		return ""
+	}
+	return t.UTC().Format(time.RFC3339)
+}
+
+// SetMode implements api.RatspeakBackend.
+func (s *Service) SetMode(_ context.Context, enabled bool) error {
 	s.opMu.Lock()
 	defer s.opMu.Unlock()
-	if s.runCtx == nil || s.runCtx.Err() != nil {
-		return errNotServing
-	}
-	defer s.wake()
-
 	if !enabled {
-		// Restore the options first; if that fails the mode stays on and
-		// so does the node, so the device stays reachable.
+		s.mu.Lock()
+		lock, lockErr := s.lock, s.lockErr
+		s.mu.Unlock()
+		if lockErr != nil || (lock != nil && lock.Status().Enabled) {
+			// With the lock on and the node off, nobody could be asked
+			// to approve anything.
+			return fmt.Errorf("%w: the owner lock is on; turn it off first", api.ErrRatspeakForbidden)
+		}
 		if err := s.mode.Disable(); err != nil {
 			return err
 		}
 		s.stopLocked()
-		s.closeCoreLocked()
-		s.mu.Lock()
-		s.pinErr = nil
-		s.mu.Unlock()
+		s.setErr(nil)
 		return nil
-	}
-
-	if err := s.ensureCoreLocked(ctx); err != nil {
-		return unavailable(err)
-	}
-	if err := s.refreshIdentityLocked(ctx); err != nil {
-		return unavailable(err)
-	}
-	if s.node == nil {
-		if err := s.startNodeLocked(ctx, passcode); err != nil {
-			return err
-		}
 	}
 	if err := s.mode.Enable(); err != nil {
 		return err
 	}
-	if s.pairing == nil {
-		if err := s.startPairingLocked(ctx); err != nil {
-			// The mode is on; the service loop retries pairing.
-			s.setErr(err)
+	if err := s.startLocked(); err != nil {
+		// The mode stays on; Serve keeps trying.
+		s.setErr(err)
+		s.wake()
+		if errors.Is(err, node.ErrSharedInstanceUnavailable) {
+			return fmt.Errorf("%w: Ratspeak mode is on, but Ratspeak Core's shared instance is not reachable yet: %v", api.ErrRatspeakUnavailable, err)
 		}
+		return err
 	}
+	s.setErr(nil)
+	s.syncMessaging()
 	return nil
 }
 
-var errNotServing = unavailable(errors.New("ratspeak: service is not running"))
-
-func (s *Service) currentPairing() pairer {
+func (s *Service) running() (node.Node, *pairing.Service, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.pairing
+	if s.node == nil || s.pairing == nil {
+		return nil, nil, fmt.Errorf("%w: Ratspeak mode is off or Core is not reachable", api.ErrRatspeakUnavailable)
+	}
+	return s.node, s.pairing, nil
 }
 
-// RequestPair implements api.RatspeakBackend.
-func (s *Service) RequestPair(ctx context.Context, peerAddress, peerName string) (api.RatspeakRequest, error) {
-	p := s.currentPairing()
-	if p == nil {
-		return api.RatspeakRequest{}, errNotRunning
-	}
-	r, err := p.RequestPair(ctx, peerAddress, peerName)
+// AddDevice implements api.RatspeakBackend.
+func (s *Service) AddDevice(ctx context.Context, ratspeakID, name, pairingCode string) (api.RatspeakDevice, error) {
+	deviceID, syncAddr, err := ratspeak.ParseID(ratspeakID)
 	if err != nil {
-		return api.RatspeakRequest{}, pairingError(err)
+		return api.RatspeakDevice{}, fmt.Errorf("%w: %v", api.ErrRatspeakBadRequest, err)
 	}
-	return toAPIRequest(r), nil
+	id, err := protocol.DeviceIDFromString(deviceID)
+	if err != nil {
+		return api.RatspeakDevice{}, fmt.Errorf("%w: device ID: %v", api.ErrRatspeakBadRequest, err)
+	}
+	if id == s.cfg.MyID() {
+		return api.RatspeakDevice{}, fmt.Errorf("%w: that is this device's own ID", api.ErrRatspeakBadRequest)
+	}
+	name = ratspeak.CleanName(name)
+
+	if pairingCode == "" {
+		if err := s.addDevice(id.String(), name, syncAddr); err != nil {
+			return api.RatspeakDevice{}, err
+		}
+		return api.RatspeakDevice{DeviceID: id.String(), Name: name, SyncAddress: syncAddr}, nil
+	}
+
+	n, p, err := s.running()
+	if err != nil {
+		return api.RatspeakDevice{}, err
+	}
+	ctx, cancel := context.WithTimeout(ctx, pairDialTimeout)
+	defer cancel()
+	conn, err := n.DialPair(ctx, syncAddr)
+	if err != nil {
+		return api.RatspeakDevice{}, fmt.Errorf("%w: could not reach the other device: %v", api.ErrRatspeakUnavailable, err)
+	}
+	defer conn.Close()
+	peer, err := p.Initiate(ctx, conn, syncAddr, pairingCode, id.String())
+	switch {
+	case err == nil:
+	case errors.Is(err, pairing.ErrWrongCode), errors.Is(err, pairing.ErrPeerUnverified), errors.Is(err, pairing.ErrBadCode),
+		errors.Is(err, pairing.ErrNotOpen), errors.Is(err, pairing.ErrBusy), errors.Is(err, pairing.ErrOtherDevice):
+		return api.RatspeakDevice{}, fmt.Errorf("%w: %v", api.ErrRatspeakBadRequest, err)
+	default:
+		return api.RatspeakDevice{}, err
+	}
+	if name == "" {
+		name = peer.Name
+	}
+	return api.RatspeakDevice{DeviceID: peer.DeviceID, Name: name, SyncAddress: peer.SyncAddress, Paired: true}, nil
 }
 
-// Pending implements api.RatspeakBackend.
-func (s *Service) Pending() []api.RatspeakRequest {
-	p := s.currentPairing()
-	if p == nil {
+// SetPairing implements api.RatspeakBackend.
+func (s *Service) SetPairing(open bool) (api.RatspeakPairing, error) {
+	n, p, err := s.running()
+	if err != nil {
+		return api.RatspeakPairing{}, err
+	}
+	if !open {
+		p.Close()
+		return api.RatspeakPairing{}, nil
+	}
+	st, err := p.Open()
+	if err != nil {
+		return api.RatspeakPairing{}, err
+	}
+	if err := n.AnnouncePair(); err != nil {
+		slog.Debug("Ratspeak: announce of the pairing address failed", "error", err)
+	}
+	return pairingState(st), nil
+}
+
+// SetOwnerLock implements api.RatspeakBackend.
+func (s *Service) SetOwnerLock(enabled bool, ownerAddr string) error {
+	s.mu.Lock()
+	lock, lockErr := s.lock, s.lockErr
+	s.mu.Unlock()
+	if lockErr != nil {
+		return lockErr
+	}
+	if lock == nil {
+		return fmt.Errorf("%w: not started", api.ErrRatspeakUnavailable)
+	}
+	if !enabled {
+		if err := lock.Disable(); err != nil {
+			return ownerErr(err)
+		}
+		s.syncMessaging()
 		return nil
 	}
-	return toAPIRequests(p.Pending())
+	// The lock asks the owner over Ratspeak, so the node has to be up.
+	if _, _, err := s.running(); err != nil {
+		return err
+	}
+	if err := lock.Enable(ownerAddr); err != nil {
+		return ownerErr(err)
+	}
+	s.syncMessaging()
+	return nil
 }
 
-// Approve implements api.RatspeakBackend.
-func (s *Service) Approve(ctx context.Context, reqID, code string) error {
-	p := s.currentPairing()
-	if p == nil {
-		return errNotRunning
+func ownerErr(err error) error {
+	if errors.Is(err, owner.ErrOwnerOnly) {
+		return fmt.Errorf("%w: %v", api.ErrRatspeakForbidden, err)
 	}
-	return pairingError(p.Approve(ctx, reqID, code))
-}
-
-// Deny implements api.RatspeakBackend.
-func (s *Service) Deny(reqID string) error {
-	p := s.currentPairing()
-	if p == nil {
-		return errNotRunning
-	}
-	return pairingError(p.Deny(reqID))
-}
-
-// Paired implements api.RatspeakBackend.
-func (s *Service) Paired() []api.RatspeakPairedDevice {
-	p := s.currentPairing()
-	if p == nil {
-		return nil
-	}
-	return toAPIPaired(p.Paired(), func(deviceID string) string {
-		id, err := protocol.DeviceIDFromString(deviceID)
-		if err != nil {
-			return ""
-		}
-		dev, ok := s.cfg.Device(id)
-		if !ok {
-			return ""
-		}
-		return ratHash(dev.Addresses)
-	})
+	return err
 }

@@ -306,11 +306,11 @@ func (a *App) startup() error {
 		return err
 	}
 
-	// Ratspeak mode. Added after the connection service and the API: it
-	// sets the node used by rat:// connections and the API's
-	// /rest/ratspeak/ backend (apiSvc is nil without a GUI). It does
-	// nothing while the mode is off.
-	a.mainService.Add(ratspeaksvc.New(a.cfg, apiSvc, build.Version))
+	// Ratspeak. Added after the connection service and the API: it sets
+	// the node used by rat:// connections, the owner lock's device gate
+	// and the API's /rest/ratspeak/ backend (apiSvc is nil without a GUI).
+	// It does nothing while Ratspeak mode and the owner lock are off.
+	a.mainService.Add(ratspeaksvc.New(a.cfg, apiSvc))
 
 	myDev, _ := a.cfg.Device(a.myID)
 	slog.Info("Loaded configuration", "name", myDev.Name)

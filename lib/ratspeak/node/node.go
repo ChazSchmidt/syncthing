@@ -5,8 +5,9 @@
 // You can obtain one at https://mozilla.org/MPL/2.0/.
 
 // Package node runs an embedded Reticulum-Go node attached to the shared
-// Reticulum instance of a local Ratspeak Core, and exposes links to the
-// sync destination as net.Conn and net.Listener.
+// Reticulum instance of a local Ratspeak Core. It exposes links to the sync
+// and pairing destinations as net.Conn and net.Listener, and sends and
+// receives Ratspeak messages under the device's own identity.
 //
 // The node never opens radio or IP interfaces of its own. All traffic goes
 // through the shared instance, so it uses whatever interfaces Core has.
@@ -34,6 +35,7 @@ import (
 	"git.quad4.io/reticulum/Reticulum-Go/pkg/link"
 	rnsnode "git.quad4.io/reticulum/Reticulum-Go/pkg/node"
 	"git.quad4.io/reticulum/Reticulum-Go/pkg/transport"
+	"git.quad4.io/reticulum/Reticulum-Go/protocols/pkg/lxmf"
 
 	"github.com/syncthing/syncthing/lib/ratspeak"
 )
@@ -53,26 +55,43 @@ const (
 
 // NodeConfig configures Start.
 type NodeConfig struct {
-	SharedInstance   string                // e.g. "127.0.0.1:37430" or abstract socket name; auto-detect if empty
-	IdentityPath     string                // fallback random identity file
-	IdentityLabel    string                // "syncthing/<device-id>"
-	Deriver          ratspeak.ChildDeriver // may be nil
+	SharedInstance   string // e.g. "127.0.0.1:37430" or abstract socket name; auto-detect if empty
+	IdentityPath     string // the device's Ratspeak identity, created if missing
 	AnnounceInterval time.Duration
 }
 
-// Node is a running Reticulum node with one inbound sync destination.
+// Node is a running Reticulum node. One identity serves three destinations:
+// sync links, pairing links and Ratspeak messages.
 type Node interface {
+	// SyncAddress is the destination peers dial to sync.
 	SyncAddress() string
 	Dial(ctx context.Context, destHash string) (net.Conn, error)
 	Listen() (net.Listener, error)
 	Announce() error
+
+	// DialPair connects to the pairing destination of the device whose
+	// sync address is syncAddr.
+	DialPair(ctx context.Context, syncAddr string) (net.Conn, error)
+	ListenPair() (net.Listener, error)
+	// AnnouncePair announces the pairing destination. It is announced
+	// only on request, while pairing is open.
+	AnnouncePair() error
+
+	// MessageAddress is the address this device sends and receives
+	// Ratspeak messages on.
+	MessageAddress() string
+	SendMessage(ctx context.Context, to, text string) error
+	SetMessageHandler(func(Message))
+	// SetMessaging turns announcing of the message address on or off.
+	// name is the display name other Ratspeak apps show for it.
+	SetMessaging(on bool, name string)
+
 	Close() error
 }
 
 // Info is optional status a Node implementation may expose. Use a type
 // assertion on Node to reach it.
 type Info interface {
-	IdentitySource() IdentitySource
 	SharedInstanceEndpoint() string
 	SharedInstanceConnected() bool
 }
@@ -87,26 +106,32 @@ type rnode struct {
 	tr       *transport.Transport
 	id       *identity.Identity
 	dest     *destination.Destination
+	pairDest *destination.Destination
+	msgr     *lxmf.Messenger
 	syncAddr string
-	source   IdentitySource
+	msgAddr  string
 	endpoint endpoint
 
 	ctx    context.Context
 	cancel context.CancelFunc
 	wg     sync.WaitGroup
 
-	mu        sync.Mutex
-	closed    bool
-	listener  *listener
-	links     map[*link.Link]struct{}
-	closeOnce sync.Once
-	closeErr  error
+	mu           sync.Mutex
+	closed       bool
+	listener     *listener
+	pairListener *listener
+	links        map[*link.Link]struct{}
+	onMessage    func(Message)
+	messaging    bool
+	verifying    int
+	closeOnce    sync.Once
+	closeErr     error
 }
 
-// Start attaches to the shared instance, loads the sync identity, registers
-// and announces the sync destination, and starts the periodic announce.
-// ctx bounds startup only.
-func Start(ctx context.Context, cfg NodeConfig) (Node, error) {
+// Start attaches to the shared instance, loads the device's identity,
+// registers its destinations, announces the sync destination and starts the
+// periodic announce.
+func Start(cfg NodeConfig) (Node, error) {
 	runningMu.Lock()
 	defer runningMu.Unlock()
 	if running {
@@ -117,7 +142,7 @@ func Start(ctx context.Context, cfg NodeConfig) (Node, error) {
 		cfg.AnnounceInterval = DefaultAnnounceInterval
 	}
 
-	key, source, err := loadKey(ctx, cfg.Deriver, cfg.IdentityLabel, cfg.IdentityPath)
+	key, err := loadOrCreateKeyFile(cfg.IdentityPath)
 	if err != nil {
 		return nil, err
 	}
@@ -161,6 +186,18 @@ func Start(ctx context.Context, cfg NodeConfig) (Node, error) {
 		id.Close()
 		return nil, fmt.Errorf("ratspeak: sync destination: %w", err)
 	}
+	pairDest, err := destination.New(id, destination.In, destination.Single, ratspeak.SyncAppName, tr, ratspeak.PairAspects...)
+	if err != nil {
+		_ = n.Stop()
+		id.Close()
+		return nil, fmt.Errorf("ratspeak: pairing destination: %w", err)
+	}
+	msgr, err := lxmf.NewDeliveryMessenger(id, tr)
+	if err != nil {
+		_ = n.Stop()
+		id.Close()
+		return nil, fmt.Errorf("ratspeak: message destination: %w", err)
+	}
 
 	rctx, cancel := context.WithCancel(context.Background())
 	r := &rnode{
@@ -168,15 +205,20 @@ func Start(ctx context.Context, cfg NodeConfig) (Node, error) {
 		tr:       tr,
 		id:       id,
 		dest:     dest,
+		pairDest: pairDest,
+		msgr:     msgr,
 		syncAddr: hex.EncodeToString(dest.GetHash()),
-		source:   source,
+		msgAddr:  hex.EncodeToString(msgr.DestinationHash()),
 		endpoint: ep,
 		ctx:      rctx,
 		cancel:   cancel,
 		links:    make(map[*link.Link]struct{}),
 	}
 	dest.AcceptsLinks(true)
-	dest.SetLinkEstablishedCallback(r.onInboundLink)
+	dest.SetLinkEstablishedCallback(func(v any) { r.onInboundLink(v, r.syncListener) })
+	pairDest.AcceptsLinks(true)
+	pairDest.SetLinkEstablishedCallback(func(v any) { r.onInboundLink(v, r.pairingListener) })
+	msgr.SetMessageHandler(r.onLXMF)
 
 	if err := r.Announce(); err != nil {
 		slog.Warn("Ratspeak: initial announce failed", "error", err)
@@ -185,7 +227,7 @@ func Start(ctx context.Context, cfg NodeConfig) (Node, error) {
 	go r.announceLoop(cfg.AnnounceInterval)
 
 	running = true
-	slog.Info("Ratspeak node started", "syncAddress", r.syncAddr, "sharedInstance", ep.String(), "identity", string(source))
+	slog.Info("Ratspeak node started", "syncAddress", r.syncAddr, "sharedInstance", ep.String())
 	return r, nil
 }
 
@@ -224,8 +266,6 @@ func rnsConfig(ep endpoint, identityPath string) *common.ReticulumConfig {
 
 func (r *rnode) SyncAddress() string { return r.syncAddr }
 
-func (r *rnode) IdentitySource() IdentitySource { return r.source }
-
 func (r *rnode) SharedInstanceEndpoint() string { return r.endpoint.String() }
 
 func (r *rnode) SharedInstanceConnected() bool { return r.tr.ConnectedToSharedInstance() }
@@ -240,7 +280,21 @@ func (r *rnode) Announce() error {
 	if r.isClosed() {
 		return ErrClosed
 	}
-	return r.dest.Announce(false, nil, nil)
+	err := r.dest.Announce(false, nil, nil)
+	r.mu.Lock()
+	messaging := r.messaging
+	r.mu.Unlock()
+	if messaging {
+		err = errors.Join(err, r.msgr.Destination().Announce(false, nil, nil))
+	}
+	return err
+}
+
+func (r *rnode) AnnouncePair() error {
+	if r.isClosed() {
+		return ErrClosed
+	}
+	return r.pairDest.Announce(false, nil, nil)
 }
 
 // announceLoop announces every interval, and again when the connection to
@@ -288,17 +342,27 @@ func (r *rnode) untrackLink(l *link.Link) {
 	r.mu.Unlock()
 }
 
-// onInboundLink runs when a peer's link to the sync destination becomes
-// active. It installs the channel reader before returning so that early
-// channel data is not dropped.
-func (r *rnode) onInboundLink(v any) {
+func (r *rnode) syncListener() *listener {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.listener
+}
+
+func (r *rnode) pairingListener() *listener {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.pairListener
+}
+
+// onInboundLink runs when a peer's link to the sync or pairing destination
+// becomes active. It installs the channel reader before returning so that
+// early channel data is not dropped.
+func (r *rnode) onInboundLink(v any, listener func() *listener) {
 	l, ok := v.(*link.Link)
 	if !ok || l == nil {
 		return
 	}
-	r.mu.Lock()
-	lis := r.listener
-	r.mu.Unlock()
+	lis := listener()
 	if lis == nil || !r.trackLink(l) {
 		l.Teardown()
 		return
@@ -356,9 +420,43 @@ func (r *rnode) Listen() (net.Listener, error) {
 	return lis, nil
 }
 
+// ListenPair returns a listener for links to the pairing destination, with
+// the same rules as Listen.
+func (r *rnode) ListenPair() (net.Listener, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.closed {
+		return nil, ErrClosed
+	}
+	if r.pairListener != nil {
+		return nil, ErrListenerActive
+	}
+	var lis *listener
+	lis = newListener(Addr{Hash: hex.EncodeToString(r.pairDest.GetHash())}, listenBacklog, func() {
+		r.mu.Lock()
+		if r.pairListener == lis {
+			r.pairListener = nil
+		}
+		r.mu.Unlock()
+	})
+	r.pairListener = lis
+	return lis, nil
+}
+
 // Dial resolves a path to destHash (32 hex characters) through the shared
 // instance, establishes a link and returns it as a net.Conn.
 func (r *rnode) Dial(ctx context.Context, destHash string) (net.Conn, error) {
+	return r.dial(ctx, destHash, false)
+}
+
+// DialPair links to the pairing destination that belongs to syncAddr. The
+// identity is learned from the sync address; the pairing address follows
+// from it.
+func (r *rnode) DialPair(ctx context.Context, syncAddr string) (net.Conn, error) {
+	return r.dial(ctx, syncAddr, true)
+}
+
+func (r *rnode) dial(ctx context.Context, destHash string, pairing bool) (net.Conn, error) {
 	if r.isClosed() {
 		return nil, ErrClosed
 	}
@@ -392,6 +490,12 @@ func (r *rnode) Dial(ctx context.Context, destHash string) (net.Conn, error) {
 	rid, err := r.recall(ctx, hash)
 	if err != nil {
 		return nil, fmt.Errorf("ratspeak: unknown identity for %s: %w", destHash, err)
+	}
+	if pairing {
+		hash = destination.Hash(rid, ratspeak.SyncAppName, ratspeak.PairAspects...)
+		if err := r.tr.AwaitPath(ctx, hash); err != nil {
+			return nil, fmt.Errorf("ratspeak: no path to the pairing address of %s: %w", destHash, err)
+		}
 	}
 	out, err := destination.FromHash(hash, rid, destination.Single, r.tr)
 	if err != nil {
@@ -457,13 +561,14 @@ func (r *rnode) recall(ctx context.Context, hash []byte) (*identity.Identity, er
 	}
 }
 
-// Close stops announcing, closes the listener, tears down all links and
+// Close stops announcing, closes the listeners, tears down all links and
 // detaches from the shared instance.
 func (r *rnode) Close() error {
 	r.closeOnce.Do(func() {
 		r.mu.Lock()
 		r.closed = true
 		lis := r.listener
+		pairLis := r.pairListener
 		links := make([]*link.Link, 0, len(r.links))
 		for l := range r.links {
 			links = append(links, l)
@@ -475,6 +580,9 @@ func (r *rnode) Close() error {
 		r.wg.Wait()
 		if lis != nil {
 			_ = lis.Close()
+		}
+		if pairLis != nil {
+			_ = pairLis.Close()
 		}
 		for _, l := range links {
 			l.Teardown()

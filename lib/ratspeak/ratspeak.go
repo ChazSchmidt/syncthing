@@ -4,49 +4,46 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this file,
 // You can obtain one at https://mozilla.org/MPL/2.0/.
 
-// Package ratspeak holds types shared by the Ratspeak transport, the Core
-// client and the pairing service.
+// Package ratspeak holds constants and address helpers shared by the
+// Ratspeak transport, pairing and the owner lock.
 package ratspeak
 
 import (
-	"context"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"net/url"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 )
-
-// ChildDeriver derives a child Reticulum identity from the active Ratspeak
-// identity. The returned key is the 64-byte Reticulum private key layout
-// (X25519 private key || Ed25519 private seed).
-type ChildDeriver interface {
-	DeriveChildIdentity(ctx context.Context, label string) ([]byte, error) // 64-byte RNS private key
-}
-
-// ErrUnsupported is returned (possibly wrapped) by a ChildDeriver when the
-// running Core does not implement derive_child_identity.
-var ErrUnsupported = errors.New("ratspeak: unsupported by Core")
 
 const (
 	// URLScheme is the Syncthing address scheme for Ratspeak links.
 	URLScheme = "rat"
 
-	// SyncAppName is the app name of the sync destination.
+	// SyncAppName is the app name of the sync and pairing destinations.
 	SyncAppName = "ratspeak"
 
 	// DestinationHashLen is the length of a Reticulum destination hash in
 	// bytes.
 	DestinationHashLen = 16
+
+	// MaxNameLen is the longest device name kept, in characters.
+	MaxNameLen = 64
+
+	maxDeviceIDLen = 80
 )
 
-// SyncAspects are the destination aspects of the sync destination.
-var SyncAspects = []string{"sync", "syncthing"}
+var (
+	// SyncAspects are the destination aspects of the sync destination.
+	SyncAspects = []string{"sync", "syncthing"}
 
-// IdentityLabel returns the derivation label used for a Syncthing device.
-func IdentityLabel(deviceID string) string {
-	return "syncthing/" + deviceID
-}
+	// PairAspects are the destination aspects of the pairing destination.
+	// It uses the same identity as the sync destination, so its hash
+	// follows from a device's sync address once the identity is known.
+	PairAspects = []string{"sync", "pair"}
+)
 
 // ParseDestinationHash decodes a 32 character hex destination hash.
 func ParseDestinationHash(s string) ([]byte, error) {
@@ -79,4 +76,68 @@ func ParseSyncURL(uri *url.URL) (string, error) {
 // SyncURL returns the device address for a destination hash.
 func SyncURL(destHash string) string {
 	return URLScheme + "://" + strings.ToLower(destHash)
+}
+
+// FormatID returns the Ratspeak ID of a device: its Syncthing device ID and
+// its sync address in one string, "<device ID>@<sync address>". Sharing it
+// gives a peer everything it needs to add the device.
+func FormatID(deviceID, syncAddr string) string {
+	return deviceID + "@" + strings.ToLower(syncAddr)
+}
+
+// ParseID splits a Ratspeak ID into the device ID and the sync address
+// (lower case hex). The device ID is only checked for shape; the caller
+// validates it as a Syncthing device ID.
+func ParseID(s string) (deviceID, syncAddr string, err error) {
+	s = strings.TrimSpace(s)
+	at := strings.LastIndexByte(s, '@')
+	if at <= 0 {
+		return "", "", errors.New("ratspeak: ID must have the form <device ID>@<sync address>")
+	}
+	deviceID = strings.ToUpper(strings.TrimSpace(s[:at]))
+	syncAddr = strings.ToLower(strings.TrimSpace(s[at+1:]))
+	if len(deviceID) > maxDeviceIDLen {
+		return "", "", errors.New("ratspeak: device ID too long")
+	}
+	for _, r := range deviceID {
+		if !(r >= 'A' && r <= 'Z' || r >= '2' && r <= '7' || r == '-') {
+			return "", "", errors.New("ratspeak: invalid character in device ID")
+		}
+	}
+	if _, err := ParseDestinationHash(syncAddr); err != nil {
+		return "", "", err
+	}
+	return deviceID, syncAddr, nil
+}
+
+// CleanName keeps the printable part of a device name a peer supplied, up
+// to MaxNameLen characters.
+func CleanName(name string) string {
+	if !utf8.ValidString(name) {
+		return ""
+	}
+	var b strings.Builder
+	n := 0
+	for _, r := range strings.TrimSpace(name) {
+		if !unicode.IsPrint(r) {
+			continue
+		}
+		if n++; n > MaxNameLen {
+			break
+		}
+		b.WriteRune(r)
+	}
+	return strings.TrimSpace(b.String())
+}
+
+// ShortID returns the first group of a device ID, the form used when a
+// device is named in a message.
+func ShortID(deviceID string) string {
+	if i := strings.IndexByte(deviceID, '-'); i > 0 {
+		return deviceID[:i]
+	}
+	if len(deviceID) > 7 {
+		return deviceID[:7]
+	}
+	return deviceID
 }

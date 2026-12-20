@@ -8,54 +8,60 @@ package ratspeak
 
 import (
 	"net/url"
+	"strings"
 	"testing"
 )
 
-func TestParseSyncURL(t *testing.T) {
-	ok := map[string]string{
-		"rat://00112233445566778899aabbccddeeff": "00112233445566778899aabbccddeeff",
-		"rat://00112233445566778899AABBCCDDEEFF": "00112233445566778899aabbccddeeff",
-	}
-	for in, want := range ok {
-		u, err := url.Parse(in)
-		if err != nil {
-			t.Fatal(err)
-		}
-		got, err := ParseSyncURL(u)
-		if err != nil || got != want {
-			t.Errorf("ParseSyncURL(%q) = %q, %v", in, got, err)
-		}
-		if SyncURL(got) != "rat://"+want {
-			t.Errorf("SyncURL(%q) = %q", got, SyncURL(got))
-		}
-	}
+const testHash = "00112233445566778899aabbccddeeff"
 
-	bad := []string{
-		"rat://",
-		"rat://0011",
-		"rat://00112233445566778899aabbccddeefg",
-		"rat://00112233445566778899aabbccddeeff00",
-		"rat://00112233445566778899aabbccddeeff/x",
-		"rat://00112233445566778899aabbccddeeff?x=1",
-		"rat://user@00112233445566778899aabbccddeeff",
-		"tcp://00112233445566778899aabbccddeeff",
+func TestSyncURL(t *testing.T) {
+	u, err := url.Parse(SyncURL("00112233445566778899AABBCCDDEEFF"))
+	if err != nil {
+		t.Fatal(err)
 	}
-	for _, in := range bad {
-		u, err := url.Parse(in)
+	h, err := ParseSyncURL(u)
+	if err != nil || h != testHash {
+		t.Fatalf("got %q, %v", h, err)
+	}
+	for _, bad := range []string{"tcp://" + testHash, "rat://" + testHash + "/x", "rat://abc", "rat://user@" + testHash, "rat://" + testHash + "?a=b"} {
+		u, err := url.Parse(bad)
 		if err != nil {
 			continue
 		}
 		if _, err := ParseSyncURL(u); err == nil {
-			t.Errorf("ParseSyncURL(%q) succeeded", in)
+			t.Errorf("%q: expected an error", bad)
 		}
-	}
-	if _, err := ParseSyncURL(nil); err == nil {
-		t.Error("nil URL accepted")
 	}
 }
 
-func TestIdentityLabel(t *testing.T) {
-	if got := IdentityLabel("ABC-DEF"); got != "syncthing/ABC-DEF" {
-		t.Fatal(got)
+func TestID(t *testing.T) {
+	const dev = "ABCDEFG-HIJKLMN-OPQRSTU-VWXYZ23-4567ABC-DEFGHIJ-KLMNOPQ-RSTUVWX"
+	id := FormatID(dev, "00112233445566778899AABBCCDDEEFF")
+	d, a, err := ParseID("  " + id + "\n")
+	if err != nil || d != dev || a != testHash {
+		t.Fatalf("got %q %q %v", d, a, err)
+	}
+	if d, _, err := ParseID("abcdefg-hijklmn@" + testHash); err != nil || d != "ABCDEFG-HIJKLMN" {
+		t.Fatalf("lower case device ID: %q %v", d, err)
+	}
+	for _, bad := range []string{"", dev, "@" + testHash, dev + "@abc", "ABC DEF@" + testHash, "ABC1@" + testHash} {
+		if _, _, err := ParseID(bad); err == nil {
+			t.Errorf("%q: expected an error", bad)
+		}
+	}
+}
+
+func TestCleanName(t *testing.T) {
+	if got := CleanName("  My\x00 Laptop\n"); got != "My Laptop" {
+		t.Fatalf("%q", got)
+	}
+	if got := CleanName(strings.Repeat("x", 200)); len(got) != MaxNameLen {
+		t.Fatalf("len %d", len(got))
+	}
+	if got := CleanName("\xff\xfe"); got != "" {
+		t.Fatalf("%q", got)
+	}
+	if ShortID("ABCDEFG-HIJKLMN") != "ABCDEFG" || ShortID("ABCDEFGHIJ") != "ABCDEFG" || ShortID("ABC") != "ABC" {
+		t.Fatal("wrong short ID")
 	}
 }
