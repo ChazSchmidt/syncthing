@@ -15,14 +15,16 @@
 #   --core-unit NAME   systemd user unit that runs ratspeakd
 #                      (default: ratspeakd.service)
 #   --gui-address ADDR GUI listen address (default: 127.0.0.1:8385)
+#   --owner ADDRESS    turn on the owner lock with this Ratspeak address as
+#                      the owner (32 hex characters; see RUNBOOK.md)
 #   --no-seed          do not pre-set Ratspeak mode in a newly created config
 #   --no-start         install and enable the unit, but do not start it
 #   -h, --help         show this help
 #
-# Ratspeak Core does not ship a systemd unit. If ratspeakd is not run by a
-# user unit named ratspeakd.service, pass --core-unit, or see RUNBOOK.md for
-# an example unit. The dependency is Wants=, so a missing Core unit does not
-# block startup.
+# Needs a stock Ratspeak Core on this machine with its shared Reticulum
+# instance turned on. If ratspeakd is not run by a user unit named
+# ratspeakd.service, pass --core-unit. The dependency is Wants=, so a missing
+# Core unit does not block startup.
 set -euo pipefail
 
 NAME="syncthing-ratspeak"
@@ -37,6 +39,7 @@ UNIT_PATH="$UNIT_DIR/$UNIT"
 binary=""
 core_unit="ratspeakd.service"
 gui_address="127.0.0.1:8385"
+owner=""
 seed=1
 start=1
 
@@ -49,6 +52,7 @@ while [ $# -gt 0 ]; do
     --binary) binary="${2:?--binary needs a path}"; shift 2 ;;
     --core-unit) core_unit="${2:?--core-unit needs a unit name}"; shift 2 ;;
     --gui-address) gui_address="${2:?--gui-address needs an address}"; shift 2 ;;
+    --owner) owner="${2:?--owner needs a Ratspeak address}"; shift 2 ;;
     --no-seed) seed=0; shift ;;
     --no-start) start=0; shift ;;
     -h|--help) usage; exit 0 ;;
@@ -63,6 +67,13 @@ esac
 case "$core_unit$gui_address" in
   *[[:space:]\"\'\\]*) die "unit name and GUI address must not contain spaces, quotes or backslashes" ;;
 esac
+
+if [ -n "$owner" ]; then
+  owner="$(printf '%s' "$owner" | tr 'A-F' 'a-f')"
+  printf '%s' "$owner" | grep -Eq '^[0-9a-f]{32}$' || die "--owner needs a Ratspeak address of 32 hex characters"
+  [ "$start" = 1 ] || die "--owner cannot be combined with --no-start"
+  command -v curl >/dev/null || die "curl not found (needed for --owner)"
+fi
 
 # Paths written by this script must not be stock Syncthing's.
 for p in "$ST_HOME" "$BIN_PATH" "$UNIT_PATH"; do
@@ -206,8 +217,17 @@ if command -v systemd-analyze >/dev/null; then
   systemd-analyze --user verify "$UNIT_PATH" || echo "warning: systemd-analyze reported problems in $UNIT_PATH" >&2
 fi
 if ! systemctl --user cat "$core_unit" >/dev/null 2>&1; then
-  echo "note: no user unit $core_unit found; make sure ratspeakd is running (see RUNBOOK.md)" >&2
+  echo "note: no user unit $core_unit found; make sure Ratspeak Core is running (see RUNBOOK.md)" >&2
 fi
+
+# api METHOD PATH [BODY]: call this instance's REST API with its own key.
+api() {
+  local key
+  key="$(sed -n 's|.*<apikey>\([^<]*\)</apikey>.*|\1|p' "$ST_HOME/config.xml" | head -n 1)"
+  [ -n "$key" ] || return 1
+  curl -fsS -m 10 -X "$1" -H "X-API-Key: $key" ${3:+-H 'Content-Type: application/json' -d "$3"} \
+    "http://$gui_address/rest/ratspeak/$2"
+}
 
 systemctl --user enable "$UNIT" >/dev/null
 if [ "$start" = 1 ]; then
@@ -215,5 +235,21 @@ if [ "$start" = 1 ]; then
   info "Started $UNIT. GUI: http://$gui_address/"
 else
   info "Enabled $UNIT (not started)"
+fi
+
+if [ -n "$owner" ]; then
+  info "Waiting for the Ratspeak node (needs Ratspeak Core's shared instance)"
+  up=0
+  for _ in $(seq 1 60); do
+    if api GET status 2>/dev/null | grep -q '"syncAddress":"[0-9a-f]\{32\}"'; then
+      up=1
+      break
+    fi
+    sleep 2
+  done
+  [ "$up" = 1 ] || die "the Ratspeak node did not come up, so the owner lock was not turned on; check Core, then run this script again with --owner"
+  api POST owner "{\"enabled\":true,\"owner\":\"$owner\"}" >/dev/null ||
+    die "could not turn on the owner lock; see the Ratspeak page in the GUI"
+  info "Owner lock on. Owner: $owner"
 fi
 echo "To keep it running without an open session: loginctl enable-linger \"\$USER\""

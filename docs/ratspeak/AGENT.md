@@ -1,108 +1,97 @@
-# Install and test Ratspeak mode with a coding agent
+# Install Syncthing over Ratspeak with a coding agent
 
-This file is written for a coding agent (Claude Code, Codex and similar) running
-on a Linux machine. To use it, tell your agent:
+This file is written for a coding agent (Claude Code, Codex and similar)
+running on a Linux machine. To use it, tell your agent:
 
 > Follow docs/ratspeak/AGENT.md in https://github.com/ChazSchmidt/syncthing
-> (branch ratspeak) to set up this machine as node P.
+> (branch ratspeak-owner-lock) to set up this machine.
 
-Use role `P` for the always-on peer and `A` or `B` for clients. The test needs
-at least two machines (P and one client); the full test uses three.
+A person without an agent can run `contrib/ratspeak/setup.sh` instead.
 
 Status: experimental. Expect to fix build issues on first run.
 
 ## Rules for the agent
 
 - Report to the user after each section and stop when a step needs them.
-- Do not change an existing Syncthing install or its config. This fork installs
-  separately as `syncthing-ratspeak` with its own config directory and GUI port.
+- Do not change an existing Syncthing install or its configuration. This fork
+  installs separately as `syncthing-ratspeak` with its own configuration
+  directory and GUI port.
 - Do not change an existing Ratspeak Core profile. If Ratspeak Core is already
-  installed or running, ask the user before continuing: the test needs a
-  separate identity, and two Cores conflict on ports 37430/37431.
-- Never type, store or guess a Ratspeak PIN, and never approve a pairing code.
-  The user does both in the browser. Ten wrong PINs in a row erase an identity.
-- Keep any code changes on a local branch and summarize them. Push or open a
-  pull request only if the user asks.
+  running, ask the user whether to use it (`--existing-core`). Two Cores
+  conflict on ports 37430 and 37431.
+- Syncthing uses its own Ratspeak identity. Never ask for, type or store the
+  PIN of any Ratspeak identity; nothing here needs one.
+- Do not handle codes. A pairing code or a claim code shows that a person is
+  at the device. Do not read one out of the API to pass it on, and do not
+  enter one for the user. Tell the user where the code is shown and let them
+  use it.
+- You may set the owner address the user gives you (`--owner`). After that the
+  device takes approvals only from that address, and you cannot turn the lock
+  off. Tell the user so before you set it.
+- Keep code changes on a local branch and summarize them. Push or open a pull
+  request only if the user asks.
 
-A person without an agent can run `contrib/ratspeak/setup.sh` instead; it
-performs sections 1 to 5 in one go.
-
-## 1. Get the code
-
-In a working directory, for example `~/src`:
-
-```bash
-git clone -b ratspeak https://github.com/ChazSchmidt/syncthing
-git clone -b derive-child-identity https://github.com/ChazSchmidt/ratspeak-core
-for r in rsReticulum rsLXMF rsLXST lrgp-rs; do git clone https://github.com/ratspeak/$r; done
-```
-
-Core builds against these sibling checkouts. Check each out at the revision
-pinned in `ratspeak-core/.github/workflows/ci.yml` (`RATSPEAK_RSRETICULUM_REF`,
-`RATSPEAK_RSLXMF_REF`, `RATSPEAK_RSLXST_REF`, `RATSPEAK_LRGP_REF`).
-
-Read `syncthing/docs/ratspeak/SPEC.md` and `syncthing/docs/ratspeak/RUNBOOK.md`.
-The runbook is the reference for every step below.
-
-## 2. Build Ratspeak Core
+## 1. Get the code and read the docs
 
 ```bash
-cd ratspeak-core
-cargo build --release -p ratspeak-host --bin ratspeakd --bin ratspeakctl
-cargo test -p ratspeak-host derive_child
-install -m 755 target/release/ratspeakd target/release/ratspeakctl ~/.local/bin/
+git clone -b ratspeak-owner-lock https://github.com/ChazSchmidt/syncthing
+cd syncthing
 ```
 
-If the build cannot be fixed quickly, ask the user whether to use the official
-`ratspeakd` release instead. Sync still works; Syncthing then uses a random sync
-identity instead of one derived by Core.
+Read `docs/ratspeak/SPEC.md` and `docs/ratspeak/RUNBOOK.md`. The runbook is
+the reference for every step below.
 
-## 3. Build the Syncthing fork
+## 2. Build and test
 
 Use the Go version named in `go.mod`.
 
 ```bash
-cd syncthing
 go mod tidy
 go run build.go assets   # generates the embedded GUI (lib/api/auto)
-go build ./cmd/syncthing
+go build -o bin/syncthing-ratspeak ./cmd/syncthing
 go test ./lib/ratspeak/... ./lib/api/ ./lib/connections/ ./lib/syncthing/
 ```
 
-## 4. Set up Core
+If `go.mod` or `go.sum` changed, say so in your report. Fix build or test
+failures on a local branch and list them.
 
-Follow RUNBOOK.md section 1:
+## 3. Install
 
-- user unit `ratspeakd.service`;
-- a new primary identity named `node-<role>`;
-- managed network mode with the shared instance on;
-- a TCP connection to a public Ratspeak transport node.
+Ask the user:
 
-Report this node's primary address to the user. They need it to pair nodes.
-
-## 5. Install and enable Ratspeak mode
+- Is Ratspeak Core already running on this machine? If so, use
+  `--existing-core`.
+- Should this device have an owner lock, and what is the owner's Ratspeak
+  address? If so, pass `--owner`.
 
 ```bash
-contrib/ratspeak/install.sh --binary ./syncthing
+contrib/ratspeak/setup.sh --name <device name> [--existing-core] [--owner <address>]
 ```
 
-Then follow RUNBOOK.md sections 2 and 3. If the Ratspeak page asks for a PIN,
-hand over to the user.
+Check the result with the status command in RUNBOOK.md section 3 and report
+the device's Ratspeak ID to the user. The ID is not a secret.
 
-## 6. Pair and share
+## 4. Connect devices
 
-Follow RUNBOOK.md sections 4 and 5. Clients pair with P only.
+Follow RUNBOOK.md section 4. You can add a device by its Ratspeak ID through
+the REST API:
 
-- On a client: send the pairing request to P's primary address (from the user).
-- On P: tell the user a request is pending. The user reads the code in their
-  Ratspeak messenger and enters it on P's Ratspeak page.
-- Share a test folder of text files and a KeePass vault, as in section 5.
+```bash
+curl -fsS -X POST -H "X-API-Key: $KEY" -d '{"id":"<Ratspeak ID>","name":"<name>"}' \
+  http://127.0.0.1:8385/rest/ratspeak/device
+```
 
-## 7. Test and report
+Adding without a code needs the same on the other device. If the user wants
+one-step pairing, they show the code on one device and type it on the other
+themselves.
 
-Run the RUNBOOK.md section 6 checklist items that apply to this node, plus
-sections 7 and 8. Report:
+With an owner lock, tell the user that a request is on its way to the owner's
+Ratspeak app and that the device connects after they reply to it.
 
-- pass or fail for each item, with timings;
+## 5. Test and report
+
+Run the checks in RUNBOOK.md section 6. Report:
+
+- pass or fail for each check;
 - build fixes made, if any;
 - anything that did not match SPEC.md or RUNBOOK.md.

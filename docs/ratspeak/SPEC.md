@@ -1,268 +1,263 @@
 # Syncthing over Ratspeak
 
-Status: draft.
+Status: draft. Linux only so far.
 
 ## Summary
 
-This fork adds an optional Ratspeak mode to Syncthing. When enabled, Syncthing
-stops using global discovery, relays and local discovery, and reaches peers over
-Reticulum through a Ratspeak Core instance running on the same machine.
+This fork lets Syncthing reach its peers over Ratspeak (Reticulum) instead of
+the internet-facing discovery and relay servers. It changes how devices find
+and reach each other, and adds two optional ways to control which devices get
+in. Device IDs, TLS, folders, sharing and the sync protocol are stock
+Syncthing.
 
-Syncthing already identifies devices by key (the device ID). It uses public
-servers only to learn where a device is. Ratspeak mode replaces that lookup with
-Reticulum's identity-based routing, so no IP address is published and no
-third-party server sees which devices sync with each other.
+Syncthing already identifies a device by its key. It uses public servers only
+to learn where that device is. Over Ratspeak the network routes to the key
+itself, so no IP address is published and no third-party server learns which
+devices sync with each other.
 
-## Goals
+## Levels
 
-- One modified Syncthing binary with a Ratspeak settings page.
-- No bundled network stack. Syncthing uses the Ratspeak Core already running on
-  the machine, so several Ratspeak apps can share one Core.
-- Minimal changes to Syncthing. Its device IDs, TLS and sync protocol are
-  unchanged.
+Everything beyond level 0 is opt-in.
 
-## First milestone
+| Level | What it adds | State |
+|---|---|---|
+| 0 | Syncthing over Ratspeak. Devices are added the stock way, or with a six-character pairing code. | Built |
+| 1 | Owner lock: a newly added device cannot connect until the owner approves it from their own Ratspeak app. | Built |
+| 2 | Key rotation. | Planned |
+| 3 | Emergency stop anchored outside the devices. | Planned |
 
-- Three Linux nodes: two clients and one always-on peer that keeps a full copy
-  of the shared folder.
-- TCP links only, through a public Reticulum transport node.
-- Global discovery, relays and local discovery disabled; sync still works.
-- Pairing uses the flow below.
-- After a link drop, Syncthing reconnects and resumes from the last good block.
+## Requirements
 
-Bluetooth, LoRa, Android and key rotation come later.
+A stock Ratspeak Core on the same machine with its shared Reticulum instance
+turned on. Nothing else is needed from Core: no Core changes, no access to its
+control channel, and no use of any Core identity or PIN.
 
-## Design
-
-### Components
+## Components
 
 ```
-Syncthing fork                                Ratspeak Core (ratspeakd)
-  lib/connections/rat_{dial,listen}.go  ┐       host socket (client kind: cli)
-  lib/ratspeak/node      (Reticulum-Go) ├─ shared Reticulum instance
-  lib/ratspeak/coreclient ──────────────┼─ host socket
-  lib/ratspeak/pairing                  │       interfaces: TCP, BLE, LoRa, ...
-  lib/api + GUI: Ratspeak page ─────────┘
+Syncthing fork                               Ratspeak Core
+  lib/connections/rat_{dial,listen}.go ┐
+  lib/connections/gate.go              │
+  lib/ratspeak/node   (Reticulum-Go) ──┼── shared Reticulum instance ── TCP, BLE, LoRa, ...
+  lib/ratspeak/pairing                 │     (127.0.0.1:37430)
+  lib/ratspeak/owner                   │
+  lib/ratspeak/service, lib/api, GUI ──┘
 ```
 
-- **Traffic.** Core's host API carries messages, not streams. Syncthing embeds
-  Reticulum-Go and attaches to Core's shared Reticulum instance (enabled in
-  Core's managed network mode), so it uses Core's interfaces. Syncthing wraps
-  each connection in its own TLS, so the Reticulum link only needs to be a
-  reliable byte stream.
-- **Control.** Syncthing connects to Core's host socket as a `cli` client (same
-  OS user) to read the active identity, derive the sync identity, and send and
-  receive pairing messages.
-- **Addresses.** New URL scheme `rat`. Device address `rat://<32 hex
-  destination hash>`; listen address `rat://local` (`rat://` does not survive URL parsing).
+Syncthing embeds a Reticulum node (Reticulum-Go) that opens no interfaces of
+its own. It attaches to Core's shared instance and uses whatever interfaces
+Core has. If the shared instance is not reachable, the node does not start.
 
-### Identity
+## Identity and addresses
 
-- Each device has a primary Ratspeak identity in Core and a separate **sync
-  identity** used only for Syncthing traffic. Only the sync identity announces.
-- The sync identity is derived by Core from the primary identity
-  (`derive_child_identity`, below), so nothing extra needs backing up. If Core
-  lacks the command, or the primary identity is a hardware identity, Syncthing
-  creates a random identity in its config directory.
-- The key is stored as `ratspeak-sync.identity` (mode 0600) in the config
-  directory, next to `ratspeak-sync.identity.source` for a derived key. Once
-  the file exists it is used as is, so the sync address does not change.
-- The Syncthing device ID is untouched. The link between a device ID and its
-  sync address is exchanged in signed messages during pairing.
-- The sync destination (app `ratspeak`, aspects `sync`, `syncthing`) announces
-  on start and every 30 minutes.
+On first use Syncthing creates a random Ratspeak identity and stores it next
+to `config.xml` (`ratspeak-sync.identity`, mode 0600). It is used for nothing
+but this Syncthing instance and is not linked to any other Ratspeak identity.
+Back it up with the Syncthing configuration; a device that loses it gets a new
+address.
 
-### Core addition: `derive_child_identity`
+One identity, three destinations:
 
-Additive command for Core's 1.x API, intended for upstream.
+| Destination | Name | Used for | Announced |
+|---|---|---|---|
+| Sync | `ratspeak.sync.syncthing` | Syncthing connections | Always, every 30 minutes |
+| Pairing | `ratspeak.sync.pair` | Code pairing | Only when a pairing code is shown |
+| Messages | `lxmf.delivery` | Owner lock | Only while the owner lock is on |
 
-- Input `{ "label", "passcode"?, "confirmed"? }`; reply `{ "label",
-  "private_key_base64", "identity_hash" }`.
-- Like Core's key exports, it needs the identity's passcode when the identity
-  has one, otherwise `confirmed: true`. Syncthing asks for the passcode once,
-  when Ratspeak mode is turned on, and stores the derived key; it never stores
-  the passcode.
-- Turning the mode on is the confirmation, so Syncthing always sends
-  `confirmed: true`, plus the passcode when the user gave one. A missing or
-  wrong passcode returns `unauthorized` (with `tries_left` when few remain);
-  Syncthing passes this to the GUI and never retries on its own, since Core
-  erases the identity after ten wrong passcodes in a row.
-- Label: 1–128 bytes of printable ASCII. Syncthing uses
-  `syncthing/<device-id>`.
-- `child = HKDF-SHA256(ikm = active identity's 64-byte private key,
-  salt = "ratspeak/child-identity/v1", info = label, L = 64)`, in the same
-  layout as a Reticulum private key (X25519 || Ed25519 seed). Deterministic per
-  primary and label.
-- Returns key material, so it is limited to `cli` and `network_app` clients.
+- Device address in Syncthing: `rat://<32 hex sync address>`.
+- Listen address: `rat://local`.
+- **Ratspeak ID**: `<device ID>@<sync address>`. One string, shown as text and
+  QR code, that holds everything another device needs to add this one.
 
-### Pairing
+Each `rat://` connection is a Reticulum link wrapped in Syncthing's own TLS,
+exactly like a TCP connection. The device ID check is Syncthing's.
 
-Users only handle primary Ratspeak addresses. Sync addresses are exchanged in
-the background.
+## Ratspeak mode
 
-1. On device A, the user enters device B's primary Ratspeak address and a name.
-2. A sends an LXMF message from its primary identity to B's: readable text with
-   a six-character code, plus a payload `{v:1, type:"pair_req", req_id,
-   device_id, sync_addr, device_name, code}`. The payload goes in an LXMF custom
-   field if Core supports it, otherwise as a final text line
-   `ratspeak-sync:v1:<base64url(json)>`.
-3. B's Syncthing sees the message through Core's `lxmf_message` events and lists
-   it as pending. The stock Ratspeak messenger shows the text, so no messenger
-   change is needed.
-4. The user enters the code on B's Ratspeak page. B adds device A and replies
-   with `{v:1, type:"pair_ack", req_id, device_id, sync_addr, device_name}`.
-5. A checks that the ack matches its request and came from the address it asked,
-   then adds device B.
-6. Folders are shared through Syncthing's normal UI.
+Turning the mode on sets:
 
-Rules: accept pairing messages only with a valid sender signature (if Core does
-not report signature validity, show a warning). Requests expire after 24 hours,
-codes are single use, and three wrong codes cancel a request.
+| Option | Value |
+|---|---|
+| Global discovery | off |
+| Local discovery | off |
+| Relays | off |
+| NAT traversal | off |
+| Listen addresses | `rat://local` added |
 
-Core only delivers `lxmf_message` events that arrive after a client
-subscribes. So that requests sent while Syncthing was stopped are not lost,
-Syncthing reads recent pairing messages with `api_search_messages` after it
-subscribes. A request keeps the expiry of its original message, and a request
-that was approved, denied or cancelled is not added again.
+The previous values are saved in `ratspeak-mode.json` and restored when the
+mode is turned off.
 
-### Ratspeak mode
+## Adding a device
 
-Turning it on sets `globalAnnounceEnabled`, `localAnnounceEnabled`,
-`relaysEnabled` and `natEnabled` to false and adds `rat://local` to the listen
-addresses. Turning it off restores the previous values.
+Three ways, all ending in an ordinary Syncthing device entry:
 
-Turning it on first sets up the sync identity. If Core needs the identity's
-PIN, the mode stays off and the Ratspeak page shows a one-time PIN field.
-If the mode is already on at startup (for example set by `install.sh`) and
-the PIN is needed, the status reports `pinRequired` and the page shows the
-same field.
+1. **Stock.** Add the device ID in Syncthing's own dialog and set its address
+   to `rat://<sync address>`. An introducer works as usual and passes `rat://`
+   addresses along.
+2. **By Ratspeak ID.** Enter the other device's Ratspeak ID on the Ratspeak
+   page. This fills in the device ID and address. The other device still has
+   to add or accept this one, as in stock Syncthing.
+3. **With a pairing code.** As 2, plus the code the other device is showing.
+   Both devices add each other in one step.
 
-While the mode is on, Syncthing starts in this order: Core connection, sync
-identity, Reticulum node, `rat://` connections, pairing. Turning it off stops
-them in reverse order. When the Core connection drops, pairing restarts on a
-new connection; the node keeps running.
+Devices added on the Ratspeak page have introducer and auto-accept off.
 
-### REST and GUI
+## Code pairing
 
-REST under `/rest/ratspeak/`, using Syncthing's API auth: `GET status`,
-`POST mode`, `POST pair`, `GET pending`, `POST approve`, `POST deny`,
-`GET paired`.
+The device to be added opens pairing and shows a random six-character code.
+The other device connects to its pairing destination and both run SPAKE2
+(RFC 9382, P-256) over the link, keyed by the code.
 
-`POST mode` takes `{"enabled": bool, "passcode"?: string}`. When Core needs
-the PIN or refuses it, the reply is a 400 with
-`{"error", "pinRequired": true, "wrongPIN"?, "triesLeft"?}`.
+- The code never crosses the network. An attacker gets one online guess per
+  attempt and nothing to test guesses against offline.
+- A code is valid for one pairing, ten minutes, and three failed attempts.
+  Pairing is closed unless someone opened it.
+- The exchange is bound to the responder's sync address, so a code relayed to
+  another device does not work.
+- The initiator checks that the device that knows the code has the device ID
+  from the Ratspeak ID it was given. If not, neither side adds the other.
 
-The Ratspeak page shows Core and shared-instance status, the device's primary
-address with a QR code, an Add device form, pending requests with a code field,
-and paired devices.
+Wire format on the link: an 8-byte preface, then frames of a 2-byte length,
+a 1-byte type and a payload.
 
-### Go interfaces
-
-```go
-// lib/ratspeak
-type ChildDeriver interface {
-    DeriveChildIdentity(ctx context.Context, label string) ([]byte, error)
-}
-
-// lib/ratspeak/node
-type NodeConfig struct {
-    SharedInstance   string // empty: auto-detect from Core's config
-    IdentityPath     string // fallback identity file
-    IdentityLabel    string
-    Deriver          ChildDeriver
-    AnnounceInterval time.Duration
-}
-type Node interface {
-    SyncAddress() string
-    Dial(ctx context.Context, destHash string) (net.Conn, error)
-    Listen() (net.Listener, error)
-    Announce() error
-    Close() error
-}
-func Start(ctx context.Context, cfg NodeConfig) (Node, error)
-
-// lib/ratspeak/coreclient
-type Client interface {
-    ActiveIdentity(ctx context.Context) (lxmfAddress, displayName string, err error)
-    DeriveChildIdentity(ctx context.Context, label string) ([]byte, error)
-    SendMessage(ctx context.Context, to, text string, payload []byte) error
-    Messages(ctx context.Context) (<-chan InboundMessage, error)
-    Close() error
-}
-type InboundMessage struct {
-    From, Text, Hash string
-    Payload          []byte
-    SignatureValid   *bool // nil if Core does not report it
-    Received         time.Time
-}
-// *Conn also has:
-//   Identity(ctx) (Identity, error) // address, display name, hardware flag
-//   DeriveChildIdentityWithAuth(ctx, label string, passcode []byte, confirmed bool) ([]byte, error)
-//   RecentPayloadMessages(ctx) ([]InboundMessage, error) // startup catch-up
-
-// lib/ratspeak/pairing
-type Service interface {
-    Status() Status
-    RequestPair(ctx context.Context, peerAddress, peerName string) (Request, error)
-    Pending() []Request
-    Approve(ctx context.Context, reqID, code string) error
-    Deny(reqID string) error
-    Paired() []PairedDevice
-}
-
-// lib/ratspeak/service: the supervisor service and the API backend.
-func New(cfg config.Wrapper, apiSvc BackendSetter, appVersion string) *Service
+```
+initiator                          responder
+preface, share A  ───────────────▶
+                  ◀───────────────  share B
+confirm A         ───────────────▶
+                  ◀───────────────  confirm B + sealed {device ID, name, sync address}
+sealed {device ID, name, sync address} ─▶
+                  ◀───────────────  done
 ```
 
-## Install
+Confirmations are HMAC-SHA256 over the session key; device details are sealed
+with AES-256-GCM under keys derived from it.
 
-Quick start on a Linux node, from a clone of this branch:
+The alphabet is `123456789ABCDEFGHJKMNPQRSTUVWXYZ` (no I, L, O or 0), the same
+as Ratspeak Agent.
 
-```bash
-contrib/ratspeak/setup.sh --name node-p
-```
+## Owner lock
 
-It builds Ratspeak Core and this fork, runs Core with its own profile,
-connects to a public Ratspeak transport node and installs Syncthing with
-Ratspeak mode on. Pairing and any PIN are done in the GUI.
+With the lock on, the device has one owner: a Ratspeak address, typically the
+messenger identity on the owner's phone. A device in the configuration that
+the owner has not approved cannot connect, whatever way it was added and over
+whatever transport.
 
-`contrib/ratspeak/install.sh` builds the fork, installs it as
-`syncthing-ratspeak` with its own config directory and GUI port, and adds a
-systemd user unit that starts after ratspeakd. It does not touch an existing
-Syncthing install. See `RUNBOOK.md` for a three-node test, and `AGENT.md`
-to have a coding agent do the setup.
+### Turning it on
+
+- **With an address.** The owner's address is given when the lock is turned
+  on (GUI, REST, or `--owner` in the install scripts).
+- **By claim.** The lock is turned on without an owner. The device shows a
+  code that changes every minute; whoever sends that code to the device's
+  message address becomes the owner. Until then the device answers nothing:
+  any message that is not the current code is dropped silently.
+
+Devices already in the configuration when the lock is turned on stay approved.
+
+### Approving a device
+
+1. A device is added (any of the three ways) and tries to connect. The
+   connection is closed after the hello exchange.
+2. The locked device sends the owner a Ratspeak message:
+   `Laptop wants to add Phone (ABCDEFG). Reply K7Q 2M9 to approve.`
+3. The owner replies with the code. The device is approved and connects on its
+   next attempt.
+
+The code only says which request is meant. The approval counts because the
+reply is a signed message from the owner's key. The signed reply is stored
+with the approval.
+
+### Owner commands
+
+Sent as Ratspeak messages to the device's message address.
+
+| Command | Effect |
+|---|---|
+| `/status` | Lock state and counts |
+| `/devices` | Approved and waiting devices |
+| `/revoke <name or ID>` | Remove the approval and the device from the configuration |
+| `/unlock` | Turn the lock off |
+
+### Rules
+
+- Only messages with a valid signature from the owner's address are acted on.
+  The owner's public key is recorded on first contact and must not change.
+- Messages from anyone else get no answer.
+- Once the lock has an owner it cannot be turned off, re-pointed, or bypassed
+  by turning Ratspeak mode off from the local GUI or REST API. Only `/unlock`
+  from the owner does that.
+- A message is acted on once; its ID is remembered.
+- Limits: three wrong claim codes block a sender for ten minutes; ten wrong
+  claim codes from any senders pause claiming for ten minutes; at most 8
+  requests wait at a time; a request is valid for 24 hours; a revoked device
+  is not asked about again for 24 hours; outgoing messages are paced.
+- If the lock's state file cannot be read, all connections are held.
+
+### What it does not cover
+
+- Someone who can write files on the device can delete the lock's state. The
+  lock protects against the network, introducers and casual local approval,
+  not against a compromised device.
+- Each locked device asks its owner separately, and `/revoke` applies to the
+  device it is sent to. Sharing one approval across devices is not built yet.
+- One owner per device.
+- Requests are sent as single-packet messages and are not stored by the
+  network. If the owner is out of reach, the device retries every minute.
+
+## REST API
+
+All under `/rest/ratspeak/`, with Syncthing's usual authentication.
+
+| Method | Path | Body | Result |
+|---|---|---|---|
+| GET | `status` | | Mode, addresses, Ratspeak ID, pairing and owner lock state |
+| POST | `mode` | `{"enabled": bool}` | Status |
+| POST | `device` | `{"id": "<Ratspeak ID>", "name": "...", "code": "..."}` | The added device; `paired` is true when a code was used |
+| POST | `pairing` | `{"open": bool}` | Pairing state with the code |
+| POST | `owner` | `{"enabled": bool, "owner": "<address>"}` | Status |
+
+Errors: 400 for bad input or a wrong code, 403 when only the owner may do it,
+503 when Ratspeak mode is off or Core is not reachable.
+
+## Files
+
+Next to `config.xml`:
+
+| File | Content |
+|---|---|
+| `ratspeak-sync.identity` | The device's Ratspeak identity |
+| `ratspeak-mode.json` | Options to restore when the mode is turned off |
+| `ratspeak-owner.json` | Owner lock state; absent while the lock is off |
+
+## Changes to stock Syncthing
+
+- `lib/connections`: the `rat://` dialer and listener, and one hook that asks
+  an optional gate whether a configured device may connect.
+- `lib/api`: the `/rest/ratspeak/` routes.
+- `lib/syncthing`: starts the Ratspeak service.
+- GUI: a Ratspeak page under Actions, and `rat` as a connection type.
 
 ## Privacy
 
-Compared with stock Syncthing:
+- With Ratspeak mode on, Syncthing contacts no discovery, relay or STUN
+  server. Usage reporting, crash reporting and upgrade checks are separate
+  options.
+- Core's shared instance is a local TCP port without authentication. Any
+  program on the machine can use Core's interfaces through it. This is how
+  Core's sharing works and is why Core keeps it behind Developer Mode.
+- The sync address is announced on the Ratspeak network. It is not linked to
+  an IP address or to another Ratspeak identity.
 
-- No device ID is published with an IP address.
-- No discovery or relay server learns which devices sync together.
-- Sync identities are separate from primary identities, so announces do not
-  reveal the owner's primary address.
+## Testing
 
-Limits: a transport node can see connection timing and volume, and Reticulum
-announces show that a sync destination exists.
+- The `rat://` transport has been run between three Linux devices over
+  Bluetooth and TCP.
+- Code pairing, the owner lock, the service and the REST handlers are covered
+  by unit tests. They have not yet been run between real devices.
 
-## Future work
+## Not built yet
 
-- **Key rotation.** A device can rotate its sync identity and send the new
-  address to paired devices without re-pairing. Stock Syncthing device IDs are
-  long-lived.
-- Per-share identities, so different peers can't link shares to one owner.
-- Bluetooth and LoRa links through Core's interfaces.
 - Android.
-- A scoped Core capability that lets an app own one address and send and
-  receive on it without key access, so Syncthing needs neither `cli` access nor
-  the shared instance.
-- An approve button in the messenger instead of typed codes.
-
-## Open questions
-
-- Core's shared-instance endpoint on Linux (TCP vs abstract socket) and
-  Reticulum-Go compatibility.
-- Whether `send_lxmf_message` supports custom fields and whether
-  `lxmf_message` events report signature validity.
-- Startup catch-up relies on `api_search_messages`, which returns at most 50
-  matches and only messages still in Core's history.
-- Throughput through a public transport node.
+- Sharing one owner approval across all of the owner's devices.
+- Key rotation and an emergency stop (levels 2 and 3).
+- Store-and-forward delivery of owner messages.

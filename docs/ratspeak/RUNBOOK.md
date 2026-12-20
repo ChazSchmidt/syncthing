@@ -1,325 +1,223 @@
-# Ratspeak mode: three-node test runbook (Linux)
+# Syncthing over Ratspeak: runbook (Linux)
 
-Tests the first milestone in `SPEC.md` on three Linux nodes:
+How to install the fork, connect devices, use a pairing code and the owner
+lock, and check the result. Design and protocol details are in `SPEC.md`.
 
-| Role | Name used below | Notes |
-|---|---|---|
-| Client | A | Edits the shared folder. |
-| Client | B | Edits the shared folder. Never needs to be online at the same time as A. |
-| Always-on peer | P | Keeps a full copy of the folder. |
+The fork installs as a second, independent Syncthing instance
+(`syncthing-ratspeak`, GUI on `127.0.0.1:8385`). An existing Syncthing install
+is not read or changed.
 
-Each node runs its own Ratspeak Core (`ratspeakd`) with its own primary
-identity. All links are TCP through a public Reticulum transport node. A and B
-pair only with P, so every change goes A -> P -> B (and back).
+## Quick start
 
-Parts of this runbook depend on code from other work streams (the `rat`
-transport, the Core client, pairing, the Ratspeak page). Steps marked
-**(depends)** use names from `SPEC.md` and must be checked against the
-implementation.
-
-## 0. Prerequisites (every node)
-
-- Linux with systemd user sessions, `ss` (iproute2), `tcpdump`, `jq`, `curl`.
-- The Go version in `go.mod`, or a prebuilt `syncthing` binary from this fork.
-- Ratspeak Core's headless host: `ratspeakd` and `ratspeakctl` from the
-  `ratspeakd-<version>-<target>.tar.gz` release archive, or built with
-  `cargo build --release -p ratspeak-host --bin ratspeakd --bin ratspeakctl`,
-  with rsReticulum, rsLXMF, rsLXST and lrgp-rs checked out next to it at the
-  revisions pinned in its `.github/workflows/ci.yml` (`setup.sh` does this).
-  Put both in `~/.local/bin`.
-- Ratspeak Core and Syncthing run as the **same OS user** (Core's host socket
-  is mode 0600).
-- Node clocks in sync (NTP). Pairing requests expire after 24 hours.
-
-## 1. Ratspeak Core (every node)
-
-Ratspeak Core does not ship a systemd unit. Example user unit,
-`~/.config/systemd/user/ratspeakd.service`:
-
-```ini
-[Unit]
-Description=Ratspeak Core host
-
-[Service]
-ExecStart=%h/.local/bin/ratspeakd --supervised
-ExecStop=%h/.local/bin/ratspeakctl stop
-Restart=on-failure
-RestartSec=5
-
-[Install]
-WantedBy=default.target
-```
-
-`install.sh` orders Syncthing after `ratspeakd.service`. If Core runs under
-another unit name, pass `--core-unit NAME` to `install.sh`. If Core uses a
-non-default profile (`--data-dir`), Syncthing needs the same
-`RATSPEAK_DATA_DIR` (add it with `systemctl --user edit syncthing-ratspeak`)
-**(depends)**.
+On each device, from a clone of this fork:
 
 ```bash
-systemctl --user daemon-reload
-systemctl --user enable --now ratspeakd.service
-loginctl enable-linger "$USER"        # keep user services running after logout (P at least)
+contrib/ratspeak/setup.sh --name my-device          # builds and runs Core too
+# or, when Ratspeak Core already runs with its shared instance on:
+contrib/ratspeak/setup.sh --existing-core
 ```
 
-Create a distinct primary identity on each node. Do not copy a Core profile
-between nodes.
+Then open `http://127.0.0.1:8385/`, set a GUI password, and go to
+Actions > Ratspeak. Sections 3 to 5 cover the rest.
 
-```bash
-ratspeakctl api_setup_create '{"displayName":"node-a"}'   # node-b, node-p on the others
-ratspeakctl api_setup_restart
-ratspeakctl api_identity | jq -r .lxmf_destination        # primary address; note it per node
-```
+## 1. Prerequisites
 
-Managed network mode with the shared Reticulum instance on. Changing network
-ownership requires Developer Mode:
+- Linux with systemd user sessions, `git`, `ss` (iproute2), `curl`.
+- Go 1.21 or newer (it fetches the version named in `go.mod`), or a prebuilt
+  binary of this fork.
+- Ratspeak Core on the same machine. To build it: Rust and `jq`.
+
+## 2. Ratspeak Core
+
+Syncthing needs one thing from Core: its shared Reticulum instance, a local
+port (`127.0.0.1:37430`) through which other programs use Core's interfaces.
+`setup.sh` turns it on. By hand:
 
 ```bash
 ratspeakctl set_developer_mode '{"enabled":true}'
 ratspeakctl set_network_ownership '{"args":{"mode":"managed","share":true}}'
 ratspeakctl api_network_ownership | jq '{mode, share, status, endpoint}'
-# expect: mode "managed", share true, status "ready",
-#         endpoint {"carrier":"tcp","packet_port":37430,"control_port":37431}
-ss -ltn '( sport = :37430 or sport = :37431 )'   # both listening on 127.0.0.1
+# expect: mode "managed", share true, status "ready"
+ss -ltn '( sport = :37430 )'                      # listening on 127.0.0.1
 ```
 
-TCP connection to a public Reticulum transport node. Ratspeak's own public
-nodes are listed in ratspeak-core (`OFFICIAL_SERVERS` in
-`crates/ratspeak-host/src/commands/interfaces.rs`, and the Connect sheet in
-`dashboard/static/js/modals.js`):
+Core must also have a way to reach the other devices: a shared public
+transport node, Bluetooth, LoRa, or a local network. Ratspeak's public nodes:
 
-| Name | Host | Port |
-|---|---|---|
-| Ruby | `1.ratspeak.org` | 4141 |
-| Emerald | `2.ratspeak.org` | 4242 |
-| Diamond | `3.ratspeak.org` | 4343 |
-
-This runbook uses Diamond. Its documented limits: a ban for 50 remote peers
-connected through one client, or more than 20 connections from one IP address.
-Three test nodes are well inside both.
+| Name | Id | Host | Port |
+|---|---|---|---|
+| Ruby | `ratspeak-ruby` | `1.ratspeak.org` | 4141 |
+| Emerald | `ratspeak-emerald` | `2.ratspeak.org` | 4242 |
+| Diamond | `ratspeak-diamond` | `3.ratspeak.org` | 4343 |
 
 ```bash
 ratspeakctl join_official_server '{"id":"ratspeak-diamond","acceptLimits":true}'
-ratspeakctl api_network_status | jq '{connected, reach_count, ways}'
-ss -tnp 'dport = :4343'                          # one ESTABLISHED connection from ratspeakd
 ```
 
-Any other public node works with
-`ratspeakctl add_tcp_connection '{"args":{"host":"HOST","port":PORT,"name":"NAME"}}'`.
-All three nodes must reach each other through it.
+The public nodes have connection limits; see Ratspeak's documentation.
 
-## 2. Install the fork (every node)
+If Core does not run as a systemd user unit named `ratspeakd.service`, pass
+`--core-unit NAME` to `install.sh`. The dependency is optional, so a missing
+unit only means Syncthing may start before Core and retry.
+
+## 3. Install
+
+`setup.sh` does all of this. To install only the Syncthing part:
 
 ```bash
-git clone <this fork> syncthing && cd syncthing
-git checkout <branch under test>
-contrib/ratspeak/install.sh                     # or: --binary /path/to/syncthing
+go mod tidy && go run build.go assets
+go build -o bin/syncthing-ratspeak ./cmd/syncthing
+contrib/ratspeak/install.sh --binary bin/syncthing-ratspeak
 ```
 
-The script:
-
-- installs `~/.local/bin/syncthing-ratspeak`;
-- generates keys and config in `~/.config/syncthing-ratspeak` (only if absent);
-- pre-sets Ratspeak mode in a new config, so the first start never contacts
-  discovery, relay or STUN servers (`--no-seed` to skip);
-- writes and starts `syncthing-ratspeak.service` with
-  `--home ~/.config/syncthing-ratspeak --gui-address 127.0.0.1:8385
-  --no-browser --no-upgrade`, `After=`/`Wants=` on the Core unit.
-
-It does not read or change an existing Syncthing install. If a stock Syncthing
-already uses port 22000, the new config gets the next free port.
-
-GUI: `http://127.0.0.1:8385/`. For a headless P, use an SSH tunnel:
-`ssh -L 8385:127.0.0.1:8385 P`. Set a GUI user and password on first visit.
-
-Shell helper for the REST calls below:
+A new install starts with Ratspeak mode on, so it never contacts Syncthing's
+discovery or relay servers. Check on the Ratspeak page, or:
 
 ```bash
-ST_KEY=$(sed -n 's:.*<apikey>\(.*\)</apikey>.*:\1:p' ~/.config/syncthing-ratspeak/config.xml)
-st() { curl -fsS -H "X-API-Key: $ST_KEY" "http://127.0.0.1:8385/rest/$1" "${@:2}"; }
+st() { curl -fsS -H "X-API-Key: $(sed -n 's|.*<apikey>\(.*\)</apikey>.*|\1|p' \
+  ~/.config/syncthing-ratspeak/config.xml)" "http://127.0.0.1:8385/rest/$1"; }
+st ratspeak/status | jq '{enabled, sharedInstanceReachable, id}'
 ```
 
-Remove with `contrib/ratspeak/uninstall.sh` (add `--purge` to delete keys and
-config).
+`id` is this device's Ratspeak ID.
 
-## 3. Ratspeak mode (every node)
+To remove: `contrib/ratspeak/uninstall.sh` (add `--purge` to delete its keys
+and configuration too).
 
-1. Open the Ratspeak page. Mode should already be on (seeded by `install.sh`);
-   if not, turn it on **(depends)**:
-   `st ratspeak/mode -X POST -d '{"enabled":true}'`
-   If the primary identity has a PIN, the page asks for it once. Use the page
-   rather than the command line, so the PIN does not end up in shell history.
-   Wrong PINs count toward Core's limit; ten in a row erase the identity.
-2. Check the options:
+## 4. Connect two devices
 
-   ```bash
-   st config/options | jq '{globalAnnounceEnabled, localAnnounceEnabled, relaysEnabled, natEnabled, listenAddresses}'
-   # expect four false values and "rat://local" in listenAddresses
-   st system/status | jq 'has("discoveryEnabled"), .connectionServiceStatus'
-   # expect false (key absent when both discovery types are off), and a "rat://local" listener without error
-   ```
+Pick one.
 
-3. Check the status card **(depends)**: `st ratspeak/status | jq`. Expect Core
-   reachable, shared instance reachable, a primary address equal to the one
-   from step 1, a sync address, and identity source `derived` (or `fallback`
-   on a Core without `derive_child_identity`).
-4. Optional, to remove all remaining Syncthing-run endpoints: Settings ->
-   General -> Anonymous Usage Reporting off, Settings -> Advanced -> Options ->
-   `crashReportingEnabled` off.
+**With a pairing code** (one step, both devices add each other):
 
-## 4. Pairing (A with P, then B with P)
+1. On device A: Ratspeak page > Show a Pairing Code.
+2. On device B: Ratspeak page > Add Device. Enter A's Ratspeak ID and the
+   code.
 
-Follows the pairing flow in `SPEC.md`. Run once for A-P and once for B-P. A
-and B do not pair with each other.
+The code works once, for ten minutes, and closes after three wrong tries.
 
-1. On A, Ratspeak page -> Add device: P's **primary** address and a name
-   **(depends)**: `st ratspeak/pair -X POST -d '{"address":"<P primary>","name":"P"}'`
-2. On P, the pairing message appears in any Ratspeak messenger on P's
-   identity, with a six-character code. The request shows on P's Ratspeak page
-   under pending (`st ratspeak/pending`).
-3. On P, enter the code: `st ratspeak/approve -X POST -d '{"id":"<req_id>","code":"<CODE>"}'`
-4. Both sides list the other under paired devices (`st ratspeak/paired`).
-   Syncthing's device list shows the peer with one address, `rat://<32 hex>`.
-5. No sync address was typed or pasted at any step.
+**Without a code:**
 
-## 5. Shared folder
+1. On device B: Add Device with A's Ratspeak ID.
+2. On device A: add B the same way, or accept B when Syncthing shows it as a
+   new device.
 
-1. On A: Add Folder, label `notes`, path `~/rs-notes`, Sharing tab: P. Put in
-   a few `.txt` files and a KeePass vault `vault.kdbx`.
-2. On P: accept the folder offer. Type Send & Receive, no ignore patterns, so P
-   keeps a full copy. Optional: staggered file versioning on P.
-3. On P: Edit folder `notes` -> Sharing -> add B.
-4. On B: accept the folder offer.
+**The stock way:** add the device ID in Syncthing's own dialog and set the
+address to `rat://<sync address>`. An introducer passes these addresses on, so
+adding one always-on device as introducer connects the rest.
 
-## 6. Test checklist
+Then share folders as usual.
 
-Record pass/fail and timings for each item.
+## 5. Owner lock (optional)
 
-| # | Milestone item | Test | Pass when |
-|---|---|---|---|
-| T1 | Three nodes; always-on peer keeps a full copy | After step 5, compare `find ~/rs-notes -type f -exec sha256sum {} + \| sort` on A, P, B. | Identical on all three. P shows the folder Up to Date. |
-| T2 | Clients need not be online together | Stop `syncthing-ratspeak` on B. On A, edit a note and add an entry to the vault (KeePassXC). Wait until P is Up to Date, then stop A. Start B. | B receives both changes from P while A is offline. `keepassxc-cli ls ~/rs-notes/vault.kdbx` on B shows the new entry. Repeat B -> P -> A. |
-| T3 | TCP only, through a public transport node | On each node: `ss -tnp state established` and `st system/connections \| jq '.connections[] \| {address, type}'`. | Only `ratspeakd` holds a connection to the transport node. Peer addresses are `rat://...`. No TCP/QUIC connection between the nodes' IP addresses. |
-| T4 | Discovery, relays, local discovery off; sync works | Step 3 checks, plus section 7 capture during T1/T2. | All four options false; no discovery, relay, STUN or LAN-announce traffic; T1 and T2 pass. |
-| T5 | Pairing uses the real flow | Section 4. Negative checks: a wrong code three times cancels the request; reusing a code fails; a request from an address other than the one asked is rejected. | Matches the pairing rules in `SPEC.md`. |
-| T6 | Reconnect and resume after a link drop | Section 8. | Syncthing reconnects without a restart and the transfer resumes; the file hash matches at the end. |
+With the lock on, a newly added device cannot connect until the owner approves
+it from their own Ratspeak app, for example the messenger on their phone.
 
-## 7. Confirm no Syncthing discovery or relay server is contacted
+Turn it on, either:
 
-Stop any stock Syncthing on the node first, or its traffic will show up too.
-Run the captures while doing T1 and T2, and through a restart of
-`syncthing-ratspeak`.
+- At install: `contrib/ratspeak/setup.sh --owner <owner's Ratspeak address>`
+  (also accepted by `install.sh`).
+- On the Ratspeak page: Owner Lock > Turn On Owner Lock, with the owner's
+  address.
+- On the Ratspeak page without an address. The page then shows a code and the
+  device's message address. Send the code to that address from the Ratspeak
+  app that should own the device.
 
-Connections owned by the fork (the process name is truncated to
-`syncthing-ratsp`):
+From then on:
+
+| The owner sends | The device does |
+|---|---|
+| the code from a request | approves that device |
+| `/status` | reports the lock state |
+| `/devices` | lists approved and waiting devices |
+| `/revoke <name or ID>` | removes that device |
+| `/unlock` | turns the lock off |
+
+When a device is added, the owner gets a message like
+`Laptop wants to add Phone (ABCDEFG). Reply K7Q 2M9 to approve.`
+
+Notes:
+
+- The device only answers its owner. Send `/status` after turning the lock on
+  to check that messages get through in both directions.
+- The lock cannot be turned off from the device once it has an owner. If the
+  owner's identity is lost, stop Syncthing and delete `ratspeak-owner.json`
+  from its configuration directory.
+- Each locked device asks its owner on its own. With the lock on three
+  devices, adding a fourth produces up to three requests.
+- Installers and agents can set the owner address. They should not be given,
+  or asked to relay, pairing or claim codes: the code is how a person shows
+  they are at the device.
+
+## 6. Checks
+
+Files arrive: create a file in a shared folder and compare
+`sha256sum` on both devices.
+
+Peers are reached over Ratspeak:
 
 ```bash
-watch -n 2 "ss -tunp | grep syncthing-ratsp"
+st system/connections | jq '.connections[] | select(.connected) | {address, type}'
+# expect addresses that are 32 hex characters and type "rat-client" or "rat-server"
+```
+
+Nothing else is contacted (stop any stock Syncthing first):
+
+```bash
+ss -tunp | grep syncthing-ratsp
 # expect only 127.0.0.1 peers (Core's shared instance, port 37430)
-```
-
-DNS lookups:
-
-```bash
-sudo resolvectl monitor | grep -Ei 'syncthing\.net'          # systemd-resolved
-# or
-sudo tcpdump -lni any 'port 53' | grep -Ei 'syncthing\.net'
-```
-
-Expect no queries for `discovery-lookup.syncthing.net`,
-`discovery-announce-v4.syncthing.net`, `discovery-announce-v6.syncthing.net`,
-`relays.syncthing.net`, `_stun._udp.syncthing.net`, `upgrades.syncthing.net`.
-`crash.syncthing.net` and `data.syncthing.net` appear only if crash or usage
-reporting is on.
-
-Syncthing's well-known ports:
-
-```bash
 sudo tcpdump -ni any 'udp port 21027 or tcp port 22067 or tcp port 22070 or udp port 3478'
+# expect no packets (local discovery, relays, STUN)
+st system/discovery            # expect {}
 ```
 
-Expect no packets (21027: local discovery, 22067/22070: relays, 3478: STUN).
+After a link drop Syncthing reconnects on its own and continues the transfer.
+A link is not kept open across a change of carrier; a reconnect is expected.
 
-From the API:
+## 7. Troubleshooting
 
-```bash
-st system/discovery        # expect {}
-st system/status | jq '.discoveryStatus // "off"'
-```
+**The Ratspeak page shows an error, or no Ratspeak ID**
 
-## 8. Link drop and resume
+- Core is not running, or its shared instance is off. Run the checks in
+  section 2, then wait: Syncthing retries on its own.
+- `ss -ltnp '( sport = :37430 )'`: if another program holds the port, stop it.
+- `journalctl --user -u syncthing-ratspeak -e` shows the reason.
 
-1. On A, create a test file large enough to take a few minutes through the
-   transport node, e.g. `head -c 20M /dev/urandom > ~/rs-notes/blob.bin`.
-2. While P is pulling it (P's GUI shows Syncing), cut A's link. Either:
+**No path to a device**
 
-   ```bash
-   # Core-level: pause the interface
-   ratspeakctl pause_interface '{"args":{"name":"Diamond"}}'
-   # or network-level: drop traffic to the transport node
-   IP=$(getent ahostsv4 3.ratspeak.org | awk 'NR==1{print $1}')
-   sudo nft add table inet rstest
-   sudo nft add chain inet rstest out '{ type filter hook output priority 0; }'
-   sudo nft add rule inet rstest out ip daddr "$IP" tcp dport 4343 drop
-   ```
+- Both devices need a common route: the same public node, the same local
+  network, or radios in range.
+- A device announces its sync address on start and every 30 minutes. Restart
+  `syncthing-ratspeak` on the other device to announce at once.
+- The address stored for the device (`rat://...`) must match the sync address
+  in its Ratspeak ID. If the device lost its identity file it has a new
+  address; add it again.
 
-3. Watch P: `st system/connections | jq '.connections'` shows A disconnected.
-   Record how long detection takes.
-4. Restore the link: `ratspeakctl resume_interface '{"args":{"name":"Diamond"}}'`
-   or `sudo nft delete table inet rstest`.
-5. Watch P reconnect on its own (Syncthing redials every
-   `reconnectionIntervalS`, 20 s by default) and finish the transfer. Record
-   time to reconnect.
-6. Check that the transfer resumed rather than restarted: P's
-   `~/rs-notes/.syncthing.blob.bin.tmp` keeps its size across the drop, and
-   P's log shows the pull continuing. Compare `sha256sum blob.bin` on A and P.
+**Pairing fails**
 
-Holding a link open across a carrier switch is out of scope; a reconnect is
-the expected behavior.
+- "has not opened pairing": the code expired, was used, or three wrong codes
+  were entered. Show a new code.
+- "could not reach the other device": no path yet. Show a new code on the
+  other device, which announces its pairing address, and try again.
+- "different device ID": the Ratspeak ID and the device showing the code do
+  not belong together. Copy the ID again.
 
-## 9. Troubleshooting
+**The owner gets no request, or the device does not answer**
 
-**Core not running or not reachable**
+- The owner's app and the device need a route to each other, and each must
+  have heard the other's announce. Restart `syncthing-ratspeak` to announce.
+- The Ratspeak page shows waiting requests and whether each has been sent.
+  Unsent requests are retried every minute.
+- Requests are short direct messages and are not stored by the network. The
+  owner's app has to be reachable when the request is sent.
 
-- `systemctl --user status ratspeakd`, `journalctl --user -u ratspeakd -e`.
-- `ratspeakctl host_info` must answer. Exit code 1 means the host refused or
-  could not be reached.
-- Syncthing and Core must run as the same user and use the same profile
-  (`RATSPEAK_DATA_DIR` or `--data-dir`).
-- `<profile>/.ratspeak-host.off` means Core was turned off; turn it on from
-  the Core app, or remove the file only if that is intended.
-- `<profile>/.ratspeak-host.failure` holds the reason a host could not open
-  the profile.
+**A device stays disconnected with the lock on**
 
-**Shared instance unreachable**
+- `journalctl` shows "Connection held" with the reason: waiting for the owner,
+  no owner yet, or revoked.
 
-- `ratspeakctl api_network_ownership | jq` must show `mode: managed`,
-  `share: true`, `status: ready`. `error` holds the reason otherwise.
-- Developer Mode must be on to change ownership, and the active identity must
-  be unlocked.
-- `ss -ltnp '( sport = :37430 or sport = :37431 )'`: if another process holds
-  these ports, stop it or move it.
-- Restart order: `systemctl --user restart ratspeakd syncthing-ratspeak`.
+**Port conflict with another Syncthing**
 
-**No path to a peer**
-
-- Both nodes connected to the transport node:
-  `ratspeakctl api_network_status | jq '{connected, ways}'` and
-  `ss -tnp 'dport = :4343'`.
-- The peer's sync destination announces on start and every 30 minutes.
-  Restart `syncthing-ratspeak` on the peer to announce at once.
-- The device address in Syncthing (`rat://<hash>`) must equal the peer's sync
-  address on its status card. A mismatch means pairing stored a stale address;
-  remove the device and pair again.
-- A ban from the transport node shows as a refused or reset TCP connection to
-  it. Check the documented limits above or switch to another public node.
-- Pairing message never arrives: check the peer's messenger for the text. If
-  it is missing, LXMF has no path to the peer's primary address yet; wait for
-  its announce or trigger one with `ratspeakctl trigger_announce` on the peer.
-
-**Port conflicts with a stock Syncthing**
-
-- GUI: `127.0.0.1:8385` in use -> rerun `install.sh --gui-address 127.0.0.1:PORT`.
-- Sync port: set by port probing when the config is generated. With Ratspeak
-  mode on, peers connect over `rat://`, so a failed TCP/QUIC listener is only
-  a log warning.
+- GUI: rerun `install.sh --gui-address 127.0.0.1:PORT`.
+- Sync port: with Ratspeak mode on, peers connect over `rat://`, so a failed
+  TCP or QUIC listener is only a log warning.
