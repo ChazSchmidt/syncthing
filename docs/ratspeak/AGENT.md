@@ -26,7 +26,7 @@ see [the runbook](RUNBOOK.md). Both paths install a separate Syncthing instance.
 
 ## 1. Prepare the checkout
 
-Start in the root of a checkout of the `ratspeak-owner-lock` branch.
+Start in the root of a checkout of the `ratspeak` branch.
 Review [the specification](SPEC.md) and [the runbook](RUNBOOK.md) before
 installation.
 
