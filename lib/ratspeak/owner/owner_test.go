@@ -52,9 +52,11 @@ type env struct {
 func newEnv(t *testing.T) *env {
 	t.Helper()
 	e := &env{
-		t:       t,
-		path:    filepath.Join(t.TempDir(), "owner.json"),
-		now:     time.Unix(1_800_000_000, 0),
+		t:    t,
+		path: filepath.Join(t.TempDir(), "owner.json"),
+		// UTC, so that times read back from the state file compare equal
+		// to the ones in memory in any local time zone.
+		now:     time.Unix(1_800_000_000, 0).UTC(),
 		devices: []Device{{ID: devOld, Name: "Server"}},
 	}
 	e.open()
