@@ -105,6 +105,7 @@ command -v go >/dev/null || die "go not found (Go 1.21 or newer; it fetches the 
 if [ -n "$owner" ]; then
   printf '%s' "$owner" | grep -Eiq '^[0-9a-f]{32}$' || die "--owner needs a Ratspeak address of 32 hex characters"
   command -v curl >/dev/null || die "curl not found (needed for --owner)"
+  command -v jq >/dev/null || die "jq not found (needed for --owner)"
 fi
 if [ "$existing_core" = 1 ]; then
   ss -ltnH '( sport = :37430 )' | grep -q . ||
@@ -221,8 +222,8 @@ fi
 # 2. Syncthing fork
 info "Building the Syncthing fork"
 mkdir -p "$repo_root/bin"
-(cd "$repo_root" && go mod tidy && go run build.go assets &&
-  go build -o "$repo_root/bin/syncthing-ratspeak" ./cmd/syncthing)
+(cd "$repo_root" && go run -mod=readonly build.go assets &&
+  go build -mod=readonly -o "$repo_root/bin/syncthing-ratspeak" ./cmd/syncthing)
 install_args=(--binary "$repo_root/bin/syncthing-ratspeak")
 [ "$existing_core" = 1 ] || install_args+=(--core-unit "$CORE_UNIT")
 [ -z "$owner" ] || install_args+=(--owner "$owner")

@@ -21,7 +21,6 @@ import (
 
 	"github.com/syncthing/syncthing/lib/api"
 	"github.com/syncthing/syncthing/lib/config"
-	"github.com/syncthing/syncthing/lib/connections"
 	"github.com/syncthing/syncthing/lib/protocol"
 	"github.com/syncthing/syncthing/lib/ratspeak"
 	"github.com/syncthing/syncthing/lib/ratspeak/node"
@@ -33,10 +32,11 @@ var ownerKey = []byte("owner public key")
 
 // fakeConfig is a configWrapper over an in-memory configuration.
 type fakeConfig struct {
-	mu   sync.Mutex
-	path string
-	id   protocol.DeviceID
-	cfg  config.Configuration
+	mu      sync.Mutex
+	path    string
+	id      protocol.DeviceID
+	cfg     config.Configuration
+	saveErr error
 }
 
 type noWait struct{}
@@ -45,7 +45,7 @@ func (noWait) Wait() {}
 
 func (c *fakeConfig) MyID() protocol.DeviceID { return c.id }
 func (c *fakeConfig) ConfigPath() string      { return c.path }
-func (c *fakeConfig) Save() error             { return nil }
+func (c *fakeConfig) Save() error             { c.mu.Lock(); defer c.mu.Unlock(); return c.saveErr }
 
 func (c *fakeConfig) Device(id protocol.DeviceID) (config.DeviceConfiguration, bool) {
 	c.mu.Lock()
@@ -190,19 +190,6 @@ type harness struct {
 	cfg  *fakeConfig
 	mode *fakeMode
 	node *fakeNode
-
-	mu   sync.Mutex
-	gate connections.DeviceGate
-}
-
-func (h *harness) allow(id protocol.DeviceID, name string) error {
-	h.mu.Lock()
-	g := h.gate
-	h.mu.Unlock()
-	if g == nil {
-		return nil
-	}
-	return g(id, name)
 }
 
 // start runs a service with Ratspeak mode on and waits for its node.
@@ -220,7 +207,7 @@ func start(t *testing.T, fn *fakeNet, n byte, modeOn bool) *harness {
 	fn.nodes[h.node.syncAddr] = h.node
 	fn.mu.Unlock()
 
-	h.svc = newService(h.cfg, h.mode, nil)
+	h.svc = newService(h.cfg, h.mode)
 	h.svc.deps = deps{
 		startNode: func(cfg node.NodeConfig) (node.Node, error) {
 			if cfg.IdentityPath != filepath.Join(filepath.Dir(h.cfg.path), IdentityFileName) {
@@ -229,11 +216,6 @@ func start(t *testing.T, fn *fakeNet, n byte, modeOn bool) *harness {
 			return h.node, nil
 		},
 		setNode: func(node.Node) {},
-		setGate: func(g connections.DeviceGate) {
-			h.mu.Lock()
-			h.gate = g
-			h.mu.Unlock()
-		},
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
@@ -244,11 +226,6 @@ func start(t *testing.T, fn *fakeNet, n byte, modeOn bool) *harness {
 	t.Cleanup(func() {
 		cancel()
 		<-done
-	})
-	h.wait(func() bool {
-		h.mu.Lock()
-		defer h.mu.Unlock()
-		return h.gate != nil
 	})
 	if modeOn {
 		h.wait(func() bool { return h.svc.Status().SyncAddress != "" })
@@ -396,9 +373,9 @@ func TestPairWithCode(t *testing.T) {
 func TestOwnerLock(t *testing.T) {
 	h := start(t, newNet(), 1, true)
 	old, fresh := protocol.DeviceID{5}, protocol.DeviceID{6}
-	h.cfg.cfg.Devices = append(h.cfg.cfg.Devices, config.DeviceConfiguration{DeviceID: old, Name: "Old"})
+	_, _ = h.cfg.Modify(func(c *config.Configuration) { c.SetDevice(config.DeviceConfiguration{DeviceID: old, Name: "Old"}) })
 
-	if err := h.allow(fresh, "Phone"); err != nil {
+	if err := h.svc.AllowDevice(fresh, "Phone"); err != nil {
 		t.Fatalf("held with the lock off: %v", err)
 	}
 	if err := h.svc.SetOwnerLock(true, "not hex"); err == nil {
@@ -411,16 +388,19 @@ func TestOwnerLock(t *testing.T) {
 	if !st.Enabled || st.Address != ownerAddr || st.Verified || st.Approved != 1 || st.ClaimCode != "" {
 		t.Fatalf("%+v", st)
 	}
-	if !h.node.messaging {
+	h.node.mu.Lock()
+	messaging := h.node.messaging
+	h.node.mu.Unlock()
+	if !messaging {
 		t.Fatal("message address not announced")
 	}
 
 	// Devices that were there stay; a new one waits for the owner.
-	if err := h.allow(old, "Old"); err != nil {
+	if err := h.svc.AllowDevice(old, "Old"); err != nil {
 		t.Fatal(err)
 	}
-	h.cfg.cfg.Devices = append(h.cfg.cfg.Devices, config.DeviceConfiguration{DeviceID: fresh, Name: "Phone"})
-	if err := h.allow(fresh, "Phone"); err == nil {
+	_, _ = h.cfg.Modify(func(c *config.Configuration) { c.SetDevice(config.DeviceConfiguration{DeviceID: fresh, Name: "Phone"}) })
+	if err := h.svc.AllowDevice(fresh, "Phone"); err == nil {
 		t.Fatal("new device not held")
 	}
 	var sent []string
@@ -442,7 +422,7 @@ func TestOwnerLock(t *testing.T) {
 	}
 
 	h.fromOwner("m1", waiting[0].Code)
-	if err := h.allow(fresh, "Phone"); err != nil {
+	if err := h.svc.AllowDevice(fresh, "Phone"); err != nil {
 		t.Fatalf("still held after approval: %v", err)
 	}
 	if st := h.svc.Status().Owner; !st.Verified || st.Approved != 2 || len(st.Waiting) != 0 {
@@ -453,7 +433,7 @@ func TestOwnerLock(t *testing.T) {
 	if _, ok := h.cfg.Device(fresh); ok {
 		t.Fatal("revoked device still in the configuration")
 	}
-	if err := h.allow(fresh, "Phone"); err == nil {
+	if err := h.svc.AllowDevice(fresh, "Phone"); err == nil {
 		t.Fatal("revoked device allowed")
 	}
 
@@ -461,7 +441,7 @@ func TestOwnerLock(t *testing.T) {
 	if st := h.svc.Status().Owner; st.Enabled {
 		t.Fatalf("%+v", st)
 	}
-	if err := h.allow(fresh, "Phone"); err != nil {
+	if err := h.svc.AllowDevice(fresh, "Phone"); err != nil {
 		t.Fatal(err)
 	}
 	if err := h.svc.SetMode(context.Background(), false); err != nil {
@@ -491,40 +471,80 @@ func TestClaimFromStatus(t *testing.T) {
 	}
 }
 
-func TestUnreadableLockHoldsEverything(t *testing.T) {
-	fn := newNet()
-	h := &harness{t: t, mode: &fakeMode{}}
-	h.cfg = &fakeConfig{path: filepath.Join(t.TempDir(), "config.xml"), id: protocol.DeviceID{1}}
-	if err := os.WriteFile(filepath.Join(filepath.Dir(h.cfg.path), OwnerFileName), []byte("{broken"), 0o600); err != nil {
+func TestGateBeforeServe(t *testing.T) {
+	cfg := &fakeConfig{path: filepath.Join(t.TempDir(), "config.xml"), id: protocol.DeviceID{1}}
+	mode := &fakeMode{}
+	s := newService(cfg, mode)
+	id := protocol.DeviceID{5}
+	if err := s.AllowDevice(id, "Peer"); err != nil {
 		t.Fatal(err)
 	}
-	h.svc = newService(h.cfg, h.mode, nil)
-	h.svc.deps = deps{
-		startNode: func(node.NodeConfig) (node.Node, error) { return &fakeNode{net: fn}, nil },
-		setNode:   func(node.Node) {},
-		setGate: func(g connections.DeviceGate) {
-			h.mu.Lock()
-			h.gate = g
-			h.mu.Unlock()
-		},
+	if err := s.lock.Enable(ownerAddr); err != nil {
+		t.Fatal(err)
+	}
+	s = newService(cfg, mode)
+	if err := s.AllowDevice(id, "Peer"); err == nil {
+		t.Fatal("new device allowed before Serve")
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan struct{})
-	go func() {
-		_ = h.svc.Serve(ctx)
-		close(done)
-	}()
-	h.wait(func() bool {
-		h.mu.Lock()
-		defer h.mu.Unlock()
-		return h.gate != nil
-	})
-	if err := h.allow(protocol.DeviceID{5}, "Old"); err == nil {
+	cancel()
+	_ = s.Serve(ctx)
+	if err := s.AllowDevice(id, "Peer"); err == nil {
+		t.Fatal("gate removed when Serve stopped")
+	}
+}
+
+func TestUnreadableLockHoldsEverything(t *testing.T) {
+	cfg := &fakeConfig{path: filepath.Join(t.TempDir(), "config.xml"), id: protocol.DeviceID{1}}
+	if err := os.WriteFile(filepath.Join(filepath.Dir(cfg.path), OwnerFileName), []byte("{broken"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s := newService(cfg, &fakeMode{})
+	if err := s.AllowDevice(protocol.DeviceID{5}, "Old"); err == nil {
 		t.Fatal("allowed with an unreadable lock")
 	}
-	if st := h.svc.Status().Owner; !st.Enabled || st.Error == "" {
+	if st := s.Status().Owner; !st.Enabled || st.Error == "" {
 		t.Fatalf("%+v", st)
 	}
-	cancel()
-	<-done
+}
+
+func TestPairLocalName(t *testing.T) {
+	fn := newNet()
+	a, b := start(t, fn, 1, true), start(t, fn, 2, true)
+	for _, test := range []struct{ input, want string }{{"Local label", "Local label"}, {"", "Local label"}, {"New label", "New label"}} {
+		st, err := b.svc.SetPairing(true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		dev, err := a.svc.AddDevice(context.Background(), b.svc.Status().ID, test.input, st.Code)
+		if err != nil {
+			t.Fatal(err)
+		}
+		saved, ok := a.cfg.Device(b.cfg.id)
+		if !ok || !dev.Paired || dev.Name != test.want || saved.Name != test.want {
+			t.Fatalf("response=%+v saved=%q", dev, saved.Name)
+		}
+		if remote, ok := b.cfg.Device(a.cfg.id); !ok || remote.Name != "device-1" {
+			t.Fatalf("remote name %q", remote.Name)
+		}
+	}
+}
+
+func TestPairRemoteSaveFailure(t *testing.T) {
+	fn := newNet()
+	a, b := start(t, fn, 1, true), start(t, fn, 2, true)
+	b.cfg.mu.Lock()
+	b.cfg.saveErr = errors.New("write failed")
+	b.cfg.mu.Unlock()
+	st, err := b.svc.SetPairing(true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dev, err := a.svc.AddDevice(context.Background(), b.svc.Status().ID, "Local", st.Code)
+	if err == nil || dev.Paired {
+		t.Fatalf("response=%+v err=%v", dev, err)
+	}
+	if _, ok := a.cfg.Device(b.cfg.id); ok {
+		t.Fatal("saved locally without confirmation")
+	}
 }

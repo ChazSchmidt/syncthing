@@ -25,6 +25,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"sort"
@@ -69,6 +70,10 @@ const (
 	retryEvery = time.Minute
 	secretLen  = 32
 )
+
+// Each successful submission starts the delay to the next reminder.
+// A local send does not confirm receipt on the owner's device.
+var reminderDelays = [...]time.Duration{5 * time.Minute, time.Hour, 6 * time.Hour}
 
 const helpText = "Commands: /status, /devices, /revoke <device>, /unlock. To approve a device, reply with the code from its request."
 
@@ -140,7 +145,8 @@ type Request struct {
 	Expires  time.Time `json:"expires"`
 	// Sent is true once the request has gone out to the owner.
 	Sent    bool      `json:"sent"`
-	nextTry time.Time // not saved
+	Sends   uint      `json:"sends,omitempty"`
+	NextTry time.Time `json:"nextTry,omitzero"`
 }
 
 type state struct {
@@ -210,6 +216,16 @@ func Open(cfg Config) (*Lock, error) {
 	if l.st.Enabled && len(l.st.Secret) != secretLen {
 		return nil, fmt.Errorf("owner lock: state file %s is incomplete", cfg.Path)
 	}
+	// Older state files recorded only whether a packet was submitted.
+	for id, r := range l.st.Requests {
+		if r == nil || id != r.DeviceID {
+			return nil, fmt.Errorf("owner lock: invalid waiting request in %s", cfg.Path)
+		}
+		if r.Sent && r.Sends == 0 {
+			r.Sends = 1
+			r.NextTry = r.Created.Add(reminderDelays[0])
+		}
+	}
 	return l, nil
 }
 
@@ -232,8 +248,9 @@ func (l *Lock) Enable(ownerAddr string) error {
 		case l.st.Owner != "":
 			return ErrOwnerOnly
 		}
+		prev := l.st
 		l.st.Owner = ownerAddr
-		return l.save()
+		return l.commit(prev)
 	}
 	secret := make([]byte, secretLen)
 	if _, err := io.ReadFull(l.cfg.Rand, secret); err != nil {
@@ -246,11 +263,7 @@ func (l *Lock) Enable(ownerAddr string) error {
 	}
 	prev := l.st
 	l.st = st
-	if err := l.save(); err != nil {
-		l.st = prev
-		return err
-	}
-	return nil
+	return l.commit(prev)
 }
 
 // Disable turns the lock off. It only works while there is no owner.
@@ -263,8 +276,9 @@ func (l *Lock) Disable() error {
 	if l.st.Owner != "" {
 		return ErrOwnerOnly
 	}
+	prev := l.st
 	l.st = state{}
-	return l.save()
+	return l.commit(prev)
 }
 
 // Status returns the state to display.
@@ -293,7 +307,7 @@ func (l *Lock) Status() Status {
 }
 
 // Allow reports whether a device in the configuration may connect. When it
-// may not, and there is an owner, the owner is asked once.
+// may not, and there is an owner, the owner is asked for approval.
 func (l *Lock) Allow(deviceID, name string) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -331,7 +345,10 @@ func (l *Lock) Allow(deviceID, name string) error {
 		Created:  now,
 		Expires:  now.Add(RequestLife),
 	}
-	_ = l.save()
+	if err := l.save(); err != nil {
+		delete(l.st.Requests, deviceID)
+		return err
+	}
 	l.kick()
 	return ErrWaiting
 }
@@ -359,31 +376,38 @@ func (l *Lock) handle(msg Message) (after func()) {
 		return nil
 	}
 
-	if from != l.st.Owner {
+	if from != l.st.Owner || (len(l.st.OwnerKey) > 0 && subtle.ConstantTimeCompare(l.st.OwnerKey, msg.FromKey) != 1) {
 		return nil
 	}
-	if len(l.st.OwnerKey) == 0 {
-		// The owner was set by address; record the key on first contact.
-		l.st.OwnerKey = append([]byte(nil), msg.FromKey...)
-		l.st.Claimed = now
-	} else if subtle.ConstantTimeCompare(l.st.OwnerKey, msg.FromKey) != 1 {
-		return nil
-	}
+
+	// Keep the previous state and queued replies until the write succeeds.
+	// Commands replace map entries. In-flight sends retain the same request pointers.
+	prev, outbox := l.st, l.outbox
 	if !l.firstSight(msg.ID) {
 		return nil
 	}
-	defer func() { _ = l.save() }()
+	if len(l.st.OwnerKey) == 0 {
+		l.st.OwnerKey = append([]byte(nil), msg.FromKey...)
+		l.st.Claimed = now
+	}
+	l.st.Approved = maps.Clone(prev.Approved)
+	l.st.Requests = maps.Clone(prev.Requests)
+	l.st.Revoked = maps.Clone(prev.Revoked)
 
 	text := strings.TrimSpace(msg.Text)
 	if strings.HasPrefix(text, "/") {
-		return l.command(text, now)
-	}
-	if c, ok := code.Extract(text); ok {
+		after = l.command(text, now)
+	} else if c, ok := code.Extract(text); ok {
 		l.approve(c, msg, now)
+	} else {
+		l.reply(helpText)
+	}
+	if err := l.commit(prev); err != nil {
+		l.outbox = outbox
+		l.reply("Could not save the owner lock. Check storage on the device and send the command again.")
 		return nil
 	}
-	l.reply(helpText)
-	return nil
+	return after
 }
 
 // claim handles a message while there is no owner: only the current code is
@@ -411,6 +435,7 @@ func (l *Lock) claim(from string, msg Message, now time.Time) {
 	if _, err := io.ReadFull(l.cfg.Rand, secret); err != nil {
 		return
 	}
+	prev := l.st
 	l.st.Secret = secret
 	l.st.Owner = from
 	l.st.OwnerKey = append([]byte(nil), msg.FromKey...)
@@ -418,7 +443,9 @@ func (l *Lock) claim(from string, msg Message, now time.Time) {
 	l.st.Limiter = code.Limiter{}
 	l.st.Misses = 0
 	l.firstSight(msg.ID)
-	_ = l.save()
+	if err := l.commit(prev); err != nil {
+		return
+	}
 	l.reply(fmt.Sprintf("You now own %s. New devices need your approval before they can connect. %s", l.name(), helpText))
 }
 
@@ -458,7 +485,7 @@ func (l *Lock) command(text string, now time.Time) (after func()) {
 	case "/unlock":
 		owner, name := l.st.Owner, l.name()
 		l.st = state{}
-		l.outbox = append(l.outbox[:0], outgoing{owner, fmt.Sprintf("Owner lock is off on %s.", name)})
+		l.outbox = []outgoing{{owner, fmt.Sprintf("Owner lock is off on %s.", name)}}
 		l.kick()
 	default:
 		l.reply(helpText)
@@ -594,12 +621,16 @@ func (l *Lock) flush(ctx context.Context) {
 			l.outbox = l.outbox[1:]
 		case l.st.Enabled && l.st.Owner != "":
 			for _, r := range l.st.Requests {
-				if !r.Sent && !r.nextTry.After(now) && (req == nil || r.Created.Before(req.Created)) {
+				if r.Sends > uint(len(reminderDelays)) || r.NextTry.After(now) {
+					continue
+				}
+				// New requests have priority over reminders.
+				if req == nil || (req.Sent && !r.Sent) || (req.Sent == r.Sent && r.Created.Before(req.Created)) {
 					req = r
 				}
 			}
 			if req != nil {
-				req.nextTry = now.Add(retryEvery)
+				req.NextTry = now.Add(retryEvery)
 				out = outgoing{l.st.Owner, fmt.Sprintf("%s wants to add %s. Reply %s to approve.", l.name(), label(req.Name, req.DeviceID), code.Format(req.Code))}
 			}
 		}
@@ -616,6 +647,13 @@ func (l *Lock) flush(ctx context.Context) {
 			// The request may have been answered or dropped meanwhile.
 			if cur := l.st.Requests[req.DeviceID]; cur == req {
 				cur.Sent = true
+				cur.Sends++
+				if cur.Sends <= uint(len(reminderDelays)) {
+					cur.NextTry = l.cfg.Now().Add(reminderDelays[cur.Sends-1])
+				} else {
+					cur.NextTry = time.Time{}
+				}
+				// Preserve pacing in memory even if the disk is temporarily unavailable.
 				_ = l.save()
 			}
 			l.mu.Unlock()
@@ -714,6 +752,16 @@ func (l *Lock) name() string {
 		return clip(n, 40)
 	}
 	return "this device"
+}
+
+// commit restores the previous policy on a failed write. The caller holds
+// the lock so no connection or outgoing reply can observe an uncommitted change.
+func (l *Lock) commit(prev state) error {
+	if err := l.save(); err != nil {
+		l.st = prev
+		return err
+	}
+	return nil
 }
 
 // save writes the state file. The caller holds the lock.

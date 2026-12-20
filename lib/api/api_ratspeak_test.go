@@ -82,6 +82,18 @@ func ratspeakDo(t *testing.T, h http.HandlerFunc, method, body string) *httptest
 	return rec
 }
 
+func ratspeakResponse(t *testing.T, rec *httptest.ResponseRecorder) map[string]any {
+	t.Helper()
+	if rec.Code != http.StatusOK {
+		t.Fatalf("got %d %s", rec.Code, rec.Body)
+	}
+	var fields map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &fields); err != nil {
+		t.Fatal(err)
+	}
+	return fields
+}
+
 func TestRatspeakNoBackend(t *testing.T) {
 	t.Parallel()
 
@@ -125,13 +137,7 @@ func TestRatspeakStatus(t *testing.T) {
 	s.SetRatspeakBackend(fb)
 
 	rec := ratspeakDo(t, s.getRatspeakStatus, http.MethodGet, "")
-	if rec.Code != http.StatusOK {
-		t.Fatalf("got %d", rec.Code)
-	}
-	var got map[string]any
-	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
-		t.Fatal(err)
-	}
+	got := ratspeakResponse(t, rec)
 	if got["id"] != testRatDev+"@"+testRatAddr || got["enabled"] != true {
 		t.Fatalf("%v", got)
 	}
@@ -161,7 +167,7 @@ func TestRatspeakMode(t *testing.T) {
 		t.Fatalf("backend called for bad requests: %v", fb.modeCalls)
 	}
 	rec := ratspeakDo(t, s.postRatspeakMode, http.MethodPost, `{"enabled":true}`)
-	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"enabled":true`) {
+	if ratspeakResponse(t, rec)["enabled"] != true {
 		t.Fatalf("got %d %s", rec.Code, rec.Body)
 	}
 
@@ -194,13 +200,13 @@ func TestRatspeakDevice(t *testing.T) {
 	if fb.addID != id || fb.addName != "Server" || fb.addCode != "K7Q2M9" {
 		t.Fatalf("backend got %q %q %q", fb.addID, fb.addName, fb.addCode)
 	}
-	if !strings.Contains(rec.Body.String(), `"paired":true`) {
+	if ratspeakResponse(t, rec)["paired"] != true {
 		t.Fatalf("%s", rec.Body)
 	}
 
 	// Without a code the device is only added.
 	rec = ratspeakDo(t, s.postRatspeakDevice, http.MethodPost, fmt.Sprintf(`{"id":%q}`, id))
-	if rec.Code != http.StatusOK || fb.addCode != "" || !strings.Contains(rec.Body.String(), `"paired":false`) {
+	if fb.addCode != "" || ratspeakResponse(t, rec)["paired"] != false {
 		t.Fatalf("got %d %s", rec.Code, rec.Body)
 	}
 
@@ -235,11 +241,11 @@ func TestRatspeakPairing(t *testing.T) {
 		t.Fatalf("got %d", rec.Code)
 	}
 	rec := ratspeakDo(t, s.postRatspeakPairing, http.MethodPost, `{"open":true}`)
-	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"code":"K7Q2M9"`) {
+	if ratspeakResponse(t, rec)["code"] != "K7Q2M9" {
 		t.Fatalf("got %d %s", rec.Code, rec.Body)
 	}
 	rec = ratspeakDo(t, s.postRatspeakPairing, http.MethodPost, `{"open":false}`)
-	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"open":false`) {
+	if ratspeakResponse(t, rec)["open"] != false {
 		t.Fatalf("got %d %s", rec.Code, rec.Body)
 	}
 	if len(fb.pairOpen) != 2 || !fb.pairOpen[0] || fb.pairOpen[1] {
@@ -260,7 +266,8 @@ func TestRatspeakOwner(t *testing.T) {
 		}
 	}
 	rec := ratspeakDo(t, s.postRatspeakOwner, http.MethodPost, `{"enabled":true,"owner":" <`+strings.ToUpper(testRatAddr)+`> "}`)
-	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"address":"`+testRatAddr+`"`) {
+	owner, ok := ratspeakResponse(t, rec)["owner"].(map[string]any)
+	if !ok || owner["address"] != testRatAddr || owner["enabled"] != true {
 		t.Fatalf("got %d %s", rec.Code, rec.Body)
 	}
 	if rec := ratspeakDo(t, s.postRatspeakOwner, http.MethodPost, `{"enabled":true}`); rec.Code != http.StatusOK {

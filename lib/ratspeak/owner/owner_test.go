@@ -13,6 +13,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -444,7 +446,7 @@ func TestRequestLimitsAndRetry(t *testing.T) {
 	if first == 0 || first > sendBurst {
 		t.Fatalf("sent %d", first)
 	}
-	e.advance(time.Hour)
+	e.advance(retryEvery)
 	if got := len(e.flush()); first+got != MaxWaiting {
 		t.Fatalf("sent %d in total", first+got)
 	}
@@ -520,5 +522,121 @@ func TestClip(t *testing.T) {
 	}
 	if clip("short", 8) != "short" {
 		t.Fatal("clipped a short string")
+	}
+}
+
+func TestOwnerWriteFailures(t *testing.T) {
+	for _, action := range []string{"enable", "assign", "claim", "disable", "request", "approve", "revoke", "unlock"} {
+		t.Run(action, func(t *testing.T) {
+			e := newEnv(t)
+			addr := ownerAddr
+			if action == "assign" || action == "claim" || action == "disable" {
+				addr = ""
+			}
+			if action != "enable" {
+				if err := e.l.Enable(addr); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if action == "approve" {
+				if err := e.l.Allow(devNew, "Phone"); !errors.Is(err, ErrWaiting) {
+					t.Fatal(err)
+				}
+				e.flush()
+			}
+			before := e.l.Status()
+			// A regular file in the parent path forces both creation and removal to fail.
+			blocked := filepath.Join(t.TempDir(), "blocked")
+			if err := os.WriteFile(blocked, nil, 0600); err != nil {
+				t.Fatal(err)
+			}
+			e.l.cfg.Path = filepath.Join(blocked, "owner.json")
+			var replies []string
+			switch action {
+			case "enable", "assign":
+				if err := e.l.Enable(ownerAddr); err == nil {
+					t.Fatal("owner change succeeded")
+				}
+			case "disable":
+				if err := e.l.Disable(); err == nil {
+					t.Fatal("disable succeeded")
+				}
+			case "claim":
+				replies = e.say(ownerAddr, ownerKey, before.ClaimCode)
+			case "request":
+				if err := e.l.Allow(devNew, "Phone"); err == nil || errors.Is(err, ErrWaiting) {
+					t.Fatal("request accepted")
+				}
+				replies = e.flush()
+			case "approve":
+				replies = e.say(ownerAddr, ownerKey, before.Waiting[0].Code)
+			case "revoke":
+				replies = e.say(ownerAddr, ownerKey, "/revoke Server")
+			case "unlock":
+				replies = e.say(ownerAddr, ownerKey, "/unlock")
+			}
+			if len(e.removed) != 0 {
+				t.Fatal("removed device on failed commit")
+			}
+			for _, reply := range replies {
+				if !strings.Contains(reply, "Could not save") {
+					t.Fatalf("unexpected reply %q", reply)
+				}
+			}
+			after := e.l.Status()
+			if after.Error == "" {
+				t.Fatal("missing write error")
+			}
+			after.Error = ""
+			if !reflect.DeepEqual(before, after) {
+				t.Fatalf("state changed: before %+v after %+v", before, after)
+			}
+			e.open()
+			if !reflect.DeepEqual(before, e.l.Status()) {
+				t.Fatal("state changed after restart")
+			}
+		})
+	}
+}
+
+func TestRequestReminders(t *testing.T) {
+	e := newEnv(t)
+	if err := e.l.Enable(ownerAddr); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.l.Allow(devNew, "Phone"); !errors.Is(err, ErrWaiting) {
+		t.Fatal(err)
+	}
+	initial := e.flush()
+	if len(initial) != 1 {
+		t.Fatal(initial)
+	}
+	for _, delay := range reminderDelays {
+		e.open()
+		e.advance(delay - time.Second)
+		if got := e.flush(); len(got) != 0 {
+			t.Fatalf("early reminder %v", got)
+		}
+		e.advance(time.Second)
+		if got := e.flush(); !slices.Equal(got, initial) {
+			t.Fatalf("reminder %v", got)
+		}
+	}
+	e.open()
+	e.advance(7 * time.Hour)
+	if got := e.flush(); len(got) != 0 {
+		t.Fatalf("too many reminders %v", got)
+	}
+}
+
+func TestRemindersStopAfterApproval(t *testing.T) {
+	e := newEnv(t)
+	_ = e.l.Enable(ownerAddr)
+	_ = e.l.Allow(devNew, "Phone")
+	e.flush()
+	e.say(ownerAddr, ownerKey, e.l.Status().Waiting[0].Code)
+	e.advance(time.Hour)
+	if got := e.flush(); len(got) != 0 {
+		t.Fatalf("sent after approval %v", got)
 	}
 }

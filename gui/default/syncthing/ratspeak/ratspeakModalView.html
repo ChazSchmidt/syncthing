@@ -194,8 +194,8 @@
                 <span class="text-monospace small">{{req.deviceID.substring(0, 7)}}</span>
                 <span class="pull-right text-monospace">{{ratspeakFormatCode(req.code)}}</span>
                 <div class="small text-muted">
-                  <span ng-if="req.sent" translate>The owner has been asked. The device connects after the owner replies with this code.</span>
-                  <span ng-if="!req.sent" translate>The request has not reached the owner yet. It is sent again automatically.</span>
+                  <span ng-if="req.sent" translate>Request sent. Waiting for the owner to reply with this code.</span>
+                  <span ng-if="!req.sent" translate>Waiting to send the request. The device will retry automatically.</span>
                 </div>
               </div>
               <p class="help-block" translate>Only the owner can approve devices or turn the lock off. The owner's commands are /status, /devices, /revoke and /unlock.</p>

@@ -25,7 +25,9 @@ Actions > Ratspeak. Sections 3 to 5 cover the rest.
 - Linux with systemd user sessions, `git`, `ss` (iproute2), `curl`.
 - Go 1.21 or newer (it fetches the version named in `go.mod`), or a prebuilt
   binary of this fork.
-- Ratspeak Core on the same machine. To build it: Rust and `jq`.
+- Ratspeak Core on the same machine. Building Core requires Rust, `jq` and
+  the native development packages used by Core.
+- Install `jq` for `--owner` and for the status checks below.
 
 ## 2. Ratspeak Core
 
@@ -65,8 +67,8 @@ unit only means Syncthing may start before Core and retry.
 `setup.sh` does all of this. To install only the Syncthing part:
 
 ```bash
-go mod tidy && go run build.go assets
-go build -o bin/syncthing-ratspeak ./cmd/syncthing
+go run -mod=readonly build.go assets
+go build -mod=readonly -o bin/syncthing-ratspeak ./cmd/syncthing
 contrib/ratspeak/install.sh --binary bin/syncthing-ratspeak
 ```
 
@@ -95,6 +97,8 @@ Pick one.
    code.
 
 The code works once, for ten minutes, and closes after three wrong tries.
+The optional name on device B is a local label for device A. Leave it blank
+to use an existing label or the peer's advertised name.
 
 **Without a code:**
 
@@ -133,13 +137,14 @@ From then on:
 | `/revoke <name or ID>` | removes that device |
 | `/unlock` | turns the lock off |
 
-When a device is added, the owner gets a message like
-`Laptop wants to add Phone (ABCDEFG). Reply K7Q 2M9 to approve.`
+The first connection attempt triggers a request with the device name, short
+ID and approval code. Check the ID before replying. The installer verifies
+the owner address through the local REST API. Send `/status` from the owner
+app to confirm two-way messaging.
 
 Notes:
 
-- The device only answers its owner. Send `/status` after turning the lock on
-  to check that messages get through in both directions.
+- The device only answers its owner.
 - The lock cannot be turned off from the device once it has an owner. If the
   owner's identity is lost, stop Syncthing and delete `ratspeak-owner.json`
   from its configuration directory.
@@ -195,26 +200,31 @@ A link is not kept open across a change of carrier; a reconnect is expected.
 
 **Pairing fails**
 
-- "has not opened pairing": the code expired, was used, or three wrong codes
-  were entered. Show a new code.
-- "could not reach the other device": no path yet. Show a new code on the
-  other device, which announces its pairing address, and try again.
-- "different device ID": the Ratspeak ID and the device showing the code do
-  not belong together. Copy the ID again.
+- If pairing closed or the code expired, show a new code. This also announces
+  the pairing address again if a route was missing.
+- If the device IDs differ, copy the ID from the device displaying the code.
+- If confirmation is lost, check both device lists. The remote device may have
+  saved its entry. Add any missing entry by Ratspeak ID or use a fresh code.
+- If either device reports a save failure, check free space and write access
+  to its configuration directory before retrying.
 
 **The owner gets no request, or the device does not answer**
 
-- The owner's app and the device need a route to each other, and each must
-  have heard the other's announce. Restart `syncthing-ratspeak` to announce.
-- The Ratspeak page shows waiting requests and whether each has been sent.
-  Unsent requests are retried every minute.
-- Requests are short direct messages and are not stored by the network. The
-  owner's app has to be reachable when the request is sent.
+- Check that the devices have a route and have received each other's
+  announces. Restarting `syncthing-ratspeak` sends a fresh announce.
+- The Ratspeak page shows when a request has been submitted locally.
+  Failed sends retry after one minute. The network stores no copy.
+- Unanswered requests get up to three reminders, with delays of five
+  minutes, one hour and six hours after successive sends. Use `/devices`
+  to retrieve pending codes at any time during the 24-hour request window.
+- If the owner state cannot be saved, the previous policy remains active.
+  Check `owner.error` in `st ratspeak/status`, restore write access and
+  resend the command. For an unclaimed lock, use the current claim code.
 
 **A device stays disconnected with the lock on**
 
-- `journalctl` shows "Connection held" with the reason: waiting for the owner,
-  no owner yet, or revoked.
+- Check `journalctl --user -u syncthing-ratspeak` for pending approval,
+  an unclaimed lock or a revoked device.
 
 **Port conflict with another Syncthing**
 

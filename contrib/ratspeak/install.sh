@@ -72,7 +72,10 @@ if [ -n "$owner" ]; then
   owner="$(printf '%s' "$owner" | tr 'A-F' 'a-f')"
   printf '%s' "$owner" | grep -Eq '^[0-9a-f]{32}$' || die "--owner needs a Ratspeak address of 32 hex characters"
   [ "$start" = 1 ] || die "--owner cannot be combined with --no-start"
+  [ "$seed" = 1 ] || [ -e "$ST_HOME/config.xml" ] || die "--owner requires Ratspeak mode on a new installation"
+  systemctl --user show-environment >/dev/null 2>&1 || die "--owner requires a systemd user session"
   command -v curl >/dev/null || die "curl not found (needed for --owner)"
+  command -v jq >/dev/null || die "jq not found (needed for --owner)"
 fi
 
 # Paths written by this script must not be stock Syncthing's.
@@ -101,10 +104,9 @@ if [ -n "$binary" ]; then
 else
   command -v go >/dev/null || die "go not found; install the Go version in go.mod or pass --binary"
   info "Building ./cmd/syncthing in $repo_root"
-  # go mod tidy fills in go.sum entries for new dependencies (Reticulum-Go);
-  # build.go assets generates lib/api/auto, which a fresh clone lacks.
-  (cd "$repo_root" && go mod tidy && go run build.go assets &&
-    go build -o "$workdir/syncthing" ./cmd/syncthing)
+  # Generate the embedded GUI before compiling a fresh checkout.
+  (cd "$repo_root" && go run -mod=readonly build.go assets &&
+    go build -mod=readonly -o "$workdir/syncthing" ./cmd/syncthing)
   src="$workdir/syncthing"
 fi
 "$src" --version >/dev/null 2>&1 || die "$src does not run (--version failed)"
@@ -207,6 +209,7 @@ mv -f "$UNIT_PATH.new" "$UNIT_PATH"
 info "Wrote $UNIT_PATH (After=/Wants=$core_unit)"
 
 if ! command -v systemctl >/dev/null || ! systemctl --user show-environment >/dev/null 2>&1; then
+  [ -z "$owner" ] || die "systemd user session unavailable; owner lock was not configured"
   echo "systemd user manager not available; start manually:"
   echo "  $BIN_PATH --home=$ST_HOME serve --gui-address=$gui_address --no-browser --no-upgrade"
   exit 0
@@ -225,7 +228,11 @@ api() {
   local key
   key="$(sed -n 's|.*<apikey>\([^<]*\)</apikey>.*|\1|p' "$ST_HOME/config.xml" | head -n 1)"
   [ -n "$key" ] || return 1
-  curl -fsS -m 10 -X "$1" -H "X-API-Key: $key" ${3:+-H 'Content-Type: application/json' -d "$3"} \
+  local -a args=()
+  if [ "$#" -eq 3 ]; then
+    args=(-H 'Content-Type: application/json' --data "$3")
+  fi
+  curl -fsS -m 10 -X "$1" -H "X-API-Key: $key" "${args[@]}" \
     "http://$gui_address/rest/ratspeak/$2"
 }
 
@@ -241,15 +248,19 @@ if [ -n "$owner" ]; then
   info "Waiting for the Ratspeak node (needs Ratspeak Core's shared instance)"
   up=0
   for _ in $(seq 1 60); do
-    if api GET status 2>/dev/null | grep -q '"syncAddress":"[0-9a-f]\{32\}"'; then
+    if api GET status 2>/dev/null | jq -e '
+      .enabled == true and .sharedInstanceReachable == true and
+      ((.syncAddress // "") | test("^[0-9a-f]{32}$"))
+    ' >/dev/null; then
       up=1
       break
     fi
     sleep 2
   done
   [ "$up" = 1 ] || die "the Ratspeak node did not come up, so the owner lock was not turned on; check Core, then run this script again with --owner"
-  api POST owner "{\"enabled\":true,\"owner\":\"$owner\"}" >/dev/null ||
-    die "could not turn on the owner lock; see the Ratspeak page in the GUI"
+  api POST owner "$(jq -cn --arg address "$owner" '{enabled:true,owner:$address}')" |
+    jq -e --arg address "$owner" '.owner.enabled == true and .owner.address == $address' >/dev/null ||
+    die "could not confirm the owner lock; check the Ratspeak page in the GUI"
   info "Owner lock on. Owner: $owner"
 fi
 echo "To keep it running without an open session: loginctl enable-linger \"\$USER\""

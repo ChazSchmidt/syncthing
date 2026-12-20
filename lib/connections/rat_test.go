@@ -121,23 +121,19 @@ func TestRatConnType(t *testing.T) {
 }
 
 func TestDeviceGate(t *testing.T) {
-	t.Cleanup(func() { SetDeviceGate(nil) })
 	id := protocol.DeviceID{1}
-	if err := checkDeviceGate(id, "a"); err != nil {
-		t.Fatal(err)
-	}
 	held := errors.New("held")
-	SetDeviceGate(func(got protocol.DeviceID, name string) error {
+	locked := service{gate: func(got protocol.DeviceID, name string) error {
 		if got != id || name != "a" {
 			t.Errorf("gate called with %v %q", got, name)
 		}
 		return held
-	})
-	if err := checkDeviceGate(id, "a"); !errors.Is(err, held) {
+	}}
+	var unlocked service
+	if err := locked.gate.check(id, "a"); !errors.Is(err, held) {
 		t.Fatalf("got %v", err)
 	}
-	SetDeviceGate(nil)
-	if err := checkDeviceGate(id, "a"); err != nil {
+	if err := unlocked.gate.check(id, "a"); err != nil {
 		t.Fatal(err)
 	}
 }

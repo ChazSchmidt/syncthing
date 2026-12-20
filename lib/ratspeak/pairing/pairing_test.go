@@ -298,3 +298,47 @@ func TestSpake(t *testing.T) {
 		t.Fatal("scalar out of range")
 	}
 }
+
+func TestResponderSaveFailure(t *testing.T) {
+	a := newSide(t, Info{DeviceID: devA, SyncAddress: addrA})
+	b := newSide(t, Info{DeviceID: devB, SyncAddress: addrB})
+	failed := errors.New("could not write configuration")
+	b.cfg.AddDevice = func(Info) error { return failed }
+	st, err := b.Open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	peer, errA, errB := run(a, b, st.Code)
+	if !errors.Is(errA, ErrRemoteSave) || !errors.Is(errB, failed) || peer != (Info{}) {
+		t.Fatalf("peer=%v initiator=%v responder=%v", peer, errA, errB)
+	}
+}
+
+type dropDoneConn struct{ net.Conn }
+
+func (c dropDoneConn) Write(p []byte) (int, error) {
+	if len(p) == 3 && p[2] == frameDone {
+		return 0, net.ErrClosed
+	}
+	return c.Conn.Write(p)
+}
+
+func TestLostConfirmation(t *testing.T) {
+	a := newSide(t, Info{DeviceID: devA, SyncAddress: addrA})
+	b := newSide(t, Info{DeviceID: devB, SyncAddress: addrB})
+	st, err := b.Open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ca, cb := net.Pipe()
+	defer ca.Close()
+	done := make(chan error, 1)
+	go func() { defer cb.Close(); done <- b.Respond(dropDoneConn{cb}) }()
+	peer, err := a.Initiate(context.Background(), ca, addrB, st.Code, devB)
+	if !errors.Is(err, ErrUnconfirmed) || peer != (Info{}) {
+		t.Fatalf("peer=%v err=%v", peer, err)
+	}
+	if err := <-done; !errors.Is(err, net.ErrClosed) || len(b.devices()) != 1 {
+		t.Fatalf("responder: %v", err)
+	}
+}

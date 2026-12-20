@@ -1,14 +1,7 @@
 # Install Syncthing over Ratspeak with a coding agent
 
-This file is written for a coding agent (Claude Code, Codex and similar)
-running on a Linux machine. To use it, tell your agent:
-
-> Follow docs/ratspeak/AGENT.md in https://github.com/ChazSchmidt/syncthing
-> (branch ratspeak-owner-lock) to set up this machine.
-
-A person without an agent can run `contrib/ratspeak/setup.sh` instead.
-
-Status: experimental. Expect to fix build issues on first run.
+Use this guide for an assisted Linux installation. For manual installation,
+see [the runbook](RUNBOOK.md). Both paths install a separate Syncthing instance.
 
 ## Rules for the agent
 
@@ -31,38 +24,29 @@ Status: experimental. Expect to fix build issues on first run.
 - Keep code changes on a local branch and summarize them. Push or open a pull
   request only if the user asks.
 
-## 1. Get the code and read the docs
+## 1. Prepare the checkout
 
-```bash
-git clone -b ratspeak-owner-lock https://github.com/ChazSchmidt/syncthing
-cd syncthing
-```
-
-Read `docs/ratspeak/SPEC.md` and `docs/ratspeak/RUNBOOK.md`. The runbook is
-the reference for every step below.
+Start in the root of a checkout of the `ratspeak-owner-lock` branch.
+Review [the specification](SPEC.md) and [the runbook](RUNBOOK.md) before
+installation.
 
 ## 2. Build and test
 
 Use the Go version named in `go.mod`.
 
 ```bash
-go mod tidy
-go run build.go assets   # generates the embedded GUI (lib/api/auto)
-go build -o bin/syncthing-ratspeak ./cmd/syncthing
+go run -mod=readonly build.go assets   # generates the embedded GUI (lib/api/auto)
+go build -mod=readonly -o bin/syncthing-ratspeak ./cmd/syncthing
 go test ./lib/ratspeak/... ./lib/api/ ./lib/connections/ ./lib/syncthing/
 ```
 
-If `go.mod` or `go.sum` changed, say so in your report. Fix build or test
-failures on a local branch and list them.
+Record any build or test failures before proceeding.
 
 ## 3. Install
 
-Ask the user:
-
-- Is Ratspeak Core already running on this machine? If so, use
-  `--existing-core`.
-- Should this device have an owner lock, and what is the owner's Ratspeak
-  address? If so, pass `--owner`.
+Use `--existing-core` for an existing shared instance. For an owner lock,
+install `jq` and `curl`, then pass the supplied address with `--owner`. Check
+the installer result before reporting the owner lock as enabled.
 
 ```bash
 contrib/ratspeak/setup.sh --name <device name> [--existing-core] [--owner <address>]
@@ -85,8 +69,8 @@ Adding without a code needs the same on the other device. If the user wants
 one-step pairing, they show the code on one device and type it on the other
 themselves.
 
-With an owner lock, tell the user that a request is on its way to the owner's
-Ratspeak app and that the device connects after they reply to it.
+With an owner lock, a new device triggers a request on its first connection
+attempt. The owner can check pending requests with `/devices`.
 
 ## 5. Test and report
 

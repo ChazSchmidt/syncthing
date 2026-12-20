@@ -277,7 +277,9 @@ func (a *App) startup() error {
 
 	connRegistry := registry.New()
 	discoveryManager := discover.NewManager(a.myID, a.cfg, a.cert, a.evLogger, addrLister, connRegistry)
-	connectionsService := connections.NewService(a.cfg, a.myID, m, tlsCfg, discoveryManager, bepProtocolName, tlsDefaultCommonName, a.evLogger, connRegistry, keyGen)
+	// Load the owner policy before starting any listeners or dialers.
+	ratspeak := ratspeaksvc.New(a.cfg)
+	connectionsService := connections.NewService(a.cfg, a.myID, m, tlsCfg, discoveryManager, bepProtocolName, tlsDefaultCommonName, a.evLogger, connRegistry, keyGen, ratspeak.AllowDevice)
 
 	addrLister.AddressLister = connectionsService
 
@@ -306,11 +308,10 @@ func (a *App) startup() error {
 		return err
 	}
 
-	// Ratspeak. Added after the connection service and the API: it sets
-	// the node used by rat:// connections, the owner lock's device gate
-	// and the API's /rest/ratspeak/ backend (apiSvc is nil without a GUI).
-	// It does nothing while Ratspeak mode and the owner lock are off.
-	a.mainService.Add(ratspeaksvc.New(a.cfg, apiSvc))
+	a.mainService.Add(ratspeak)
+	if apiSvc != nil {
+		apiSvc.SetRatspeakBackend(ratspeak)
+	}
 
 	myDev, _ := a.cfg.Device(a.myID)
 	slog.Info("Loaded configuration", "name", myDev.Name)

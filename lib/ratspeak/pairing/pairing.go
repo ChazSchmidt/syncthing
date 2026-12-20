@@ -55,13 +55,14 @@ var preface = []byte("RSPAIR1\x00")
 
 // Frame types.
 const (
-	frameShare   = 1
-	frameConfirm = 2
-	frameInfo    = 3
-	frameDone    = 4
-	frameClosed  = 16
-	frameBusy    = 17
-	frameWrong   = 18
+	frameShare      = 1
+	frameConfirm    = 2
+	frameInfo       = 3
+	frameDone       = 4
+	frameClosed     = 16
+	frameBusy       = 17
+	frameWrong      = 18
+	frameSaveFailed = 19
 )
 
 var (
@@ -80,6 +81,11 @@ var (
 	// device that was asked for.
 	ErrOtherDevice = errors.New("pairing: the device at that address has a different device ID")
 
+	// ErrRemoteSave means the responder reported a configuration error.
+	ErrRemoteSave = errors.New("pairing: the other device could not save its configuration")
+	// ErrUnconfirmed means the responder may already have saved the device.
+	ErrUnconfirmed = errors.New("pairing: confirmation lost; check the other device before retrying")
+
 	errProtocol = errors.New("pairing: protocol error")
 )
 
@@ -94,7 +100,7 @@ type Info struct {
 type Config struct {
 	// Self returns this device. It is called for every handshake.
 	Self func() Info
-	// AddDevice adds a paired device to the configuration.
+	// AddDevice saves a paired device to the configuration.
 	AddDevice func(Info) error
 
 	Rand    io.Reader        // default crypto/rand
@@ -228,11 +234,12 @@ func (s *Service) Respond(c net.Conn) error {
 	}
 	s.busy = true
 	s.mu.Unlock()
-	defer func() {
+	release := sync.OnceFunc(func() {
 		s.mu.Lock()
 		s.busy = false
 		s.mu.Unlock()
-	}()
+	})
+	defer release()
 
 	self := s.cfg.Self()
 	ctxBytes := pairingContext(self.SyncAddress)
@@ -246,6 +253,7 @@ func (s *Service) Respond(c net.Conn) error {
 	key, err := sp.finish(shareA, ctxBytes)
 	if err != nil {
 		s.miss(st.Code)
+		release()
 		return errors.Join(err, writeFrame(c, frameWrong, nil))
 	}
 	confirmA, err := readFrame(c, frameConfirm)
@@ -256,6 +264,7 @@ func (s *Service) Respond(c net.Conn) error {
 	}
 	if !hmac.Equal(confirmA, mac(key, "confirm initiator")) {
 		s.miss(st.Code)
+		release()
 		return errors.Join(ErrWrongCode, writeFrame(c, frameWrong, nil))
 	}
 
@@ -281,8 +290,11 @@ func (s *Service) Respond(c net.Conn) error {
 	if err != nil {
 		return err
 	}
-	if err := s.cfg.AddDevice(peer); err != nil {
-		return fmt.Errorf("pairing: add device: %w", err)
+	// A peer can start the next exchange as soon as it reads the result.
+	err = s.cfg.AddDevice(peer)
+	release()
+	if err != nil {
+		return errors.Join(fmt.Errorf("pairing: add device: %w", err), writeFrame(c, frameSaveFailed, nil))
 	}
 	return writeFrame(c, frameDone, nil)
 }
@@ -300,11 +312,23 @@ func (s *Service) miss(used string) {
 	}
 }
 
-// Initiate runs the initiator side on c, a connection to the pairing
-// destination of the device whose sync address is peerSyncAddr, and adds
-// that device on success. When wantDeviceID is set, the peer must have that
-// device ID; if it has another, neither side adds the other.
+// Initiate pairs both devices using the peer's advertised name.
 func (s *Service) Initiate(ctx context.Context, c net.Conn, peerSyncAddr, pairingCode, wantDeviceID string) (Info, error) {
+	peer, err := s.Exchange(ctx, c, peerSyncAddr, pairingCode, wantDeviceID)
+	if err != nil {
+		return Info{}, err
+	}
+	if err := s.cfg.AddDevice(peer); err != nil {
+		return Info{}, fmt.Errorf("pairing: add device: %w", err)
+	}
+	return peer, nil
+}
+
+// Exchange runs the initiator side on c, a connection to the pairing
+// destination of the device whose sync address is peerSyncAddr. The caller
+// saves the returned peer with its local settings after confirmation.
+// A mismatched wantDeviceID stops the exchange before either side adds a device.
+func (s *Service) Exchange(ctx context.Context, c net.Conn, peerSyncAddr, pairingCode, wantDeviceID string) (Info, error) {
 	pairingCode, ok := code.Normalize(pairingCode)
 	if !ok {
 		return Info{}, ErrBadCode
@@ -369,11 +393,16 @@ func (s *Service) Initiate(ctx context.Context, c net.Conn, peerSyncAddr, pairin
 	if err := writeFrame(c, frameInfo, sealed); err != nil {
 		return Info{}, err
 	}
-	// The peer has what it needs; its last frame only confirms that.
-	_, _ = readFrame(c, frameDone)
-
-	if err := s.cfg.AddDevice(peer); err != nil {
-		return Info{}, fmt.Errorf("pairing: add device: %w", err)
+	// The responder confirms only after saving the initiating device.
+	done, err := readFrame(c, frameDone)
+	if errors.Is(err, ErrRemoteSave) {
+		return Info{}, err
+	}
+	if err != nil {
+		return Info{}, fmt.Errorf("%w: %w", ErrUnconfirmed, err)
+	}
+	if len(done) != 0 {
+		return Info{}, ErrUnconfirmed
 	}
 	return peer, nil
 }
@@ -469,6 +498,11 @@ func readFrame(r io.Reader, want byte) ([]byte, error) {
 		return nil, ErrBusy
 	case frameWrong:
 		return nil, ErrWrongCode
+	case frameSaveFailed:
+		if want == frameDone {
+			return nil, ErrRemoteSave
+		}
+		return nil, errProtocol
 	}
 	return nil, errProtocol
 }

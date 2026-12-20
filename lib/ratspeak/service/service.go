@@ -48,11 +48,6 @@ const (
 	pairDialTimeout = 3 * time.Minute
 )
 
-// BackendSetter is the part of the API service that takes the backend.
-type BackendSetter interface {
-	SetRatspeakBackend(api.RatspeakBackend)
-}
-
 // configWrapper is the part of config.Wrapper the service uses.
 type configWrapper interface {
 	MyID() protocol.DeviceID
@@ -73,18 +68,18 @@ type modeSwitch interface {
 type deps struct {
 	startNode func(cfg node.NodeConfig) (node.Node, error)
 	setNode   func(node.Node)
-	setGate   func(connections.DeviceGate)
 }
 
 // Service is a suture service. It is also the API's RatspeakBackend.
 type Service struct {
-	cfg       configWrapper
-	mode      modeSwitch
-	api       BackendSetter
-	deps      deps
-	keyPath   string
-	ownerPath string
-	kick      chan struct{}
+	cfg     configWrapper
+	mode    modeSwitch
+	deps    deps
+	keyPath string
+	kick    chan struct{}
+
+	lock    *owner.Lock
+	lockErr error
 
 	opMu sync.Mutex // serializes start, stop and mode changes
 
@@ -92,65 +87,56 @@ type Service struct {
 	node     node.Node
 	pairing  *pairing.Service
 	pairStop context.CancelFunc
-	lock     *owner.Lock
-	lockErr  error
 	lastErr  string
 }
 
 var _ api.RatspeakBackend = (*Service)(nil)
 
-// New returns the Ratspeak service for cfg. apiSvc may be nil when the GUI
-// is disabled.
-func New(cfg config.Wrapper, apiSvc BackendSetter) *Service {
-	s := newService(cfg, mode.New(cfg), apiSvc)
-	s.deps = deps{
-		startNode: node.Start,
-		setNode:   connections.SetRatspeakNode,
-		setGate:   connections.SetDeviceGate,
-	}
+// New loads the owner lock before the connection service is constructed.
+func New(cfg config.Wrapper) *Service {
+	s := newService(cfg, mode.New(cfg))
+	s.deps = deps{startNode: node.Start, setNode: connections.SetRatspeakNode}
 	return s
 }
 
-func newService(cfg configWrapper, m modeSwitch, apiSvc BackendSetter) *Service {
+func newService(cfg configWrapper, m modeSwitch) *Service {
 	dir := filepath.Dir(cfg.ConfigPath())
-	return &Service{
-		cfg:       cfg,
-		mode:      m,
-		api:       apiSvc,
-		keyPath:   filepath.Join(dir, IdentityFileName),
-		ownerPath: filepath.Join(dir, OwnerFileName),
-		kick:      make(chan struct{}, 1),
+	s := &Service{
+		cfg:     cfg,
+		mode:    m,
+		keyPath: filepath.Join(dir, IdentityFileName),
+		kick:    make(chan struct{}, 1),
 	}
-}
-
-func (s *Service) String() string {
-	return fmt.Sprintf("ratspeak.Service@%p", s)
-}
-
-// Serve runs until ctx ends. It applies the owner lock, brings the node up
-// when the saved mode says on, keeps trying while Core is not running, and
-// tears everything down on exit.
-func (s *Service) Serve(ctx context.Context) error {
-	lock, err := owner.Open(owner.Config{
-		Path:         s.ownerPath,
+	s.lock, s.lockErr = owner.Open(owner.Config{
+		Path:         filepath.Join(dir, OwnerFileName),
 		Send:         s.sendMessage,
 		DeviceName:   s.deviceName,
 		Devices:      s.otherDevices,
 		RemoveDevice: s.removeDevice,
 		Rand:         rand.Reader,
 	})
-	s.mu.Lock()
-	s.lock, s.lockErr = lock, err
-	s.mu.Unlock()
-	if err != nil {
-		// The lock's state cannot be read, so it is not known which
-		// devices were approved. Hold them all until this is fixed.
-		slog.ErrorContext(ctx, "Ratspeak owner lock state is unreadable; holding all connections", "error", err)
-		s.deps.setGate(func(protocol.DeviceID, string) error { return err })
-	} else {
-		s.deps.setGate(func(id protocol.DeviceID, name string) error { return lock.Allow(id.String(), name) })
+	if s.lockErr != nil {
+		slog.Error("Ratspeak owner lock state is unreadable; holding all connections", "error", s.lockErr)
 	}
+	return s
+}
 
+// AllowDevice applies the same policy throughout the connection service's
+// lifetime, including while the Reticulum node is starting or restarting.
+func (s *Service) AllowDevice(id protocol.DeviceID, name string) error {
+	if s.lockErr != nil {
+		return s.lockErr
+	}
+	return s.lock.Allow(id.String(), name)
+}
+
+func (s *Service) String() string {
+	return fmt.Sprintf("ratspeak.Service@%p", s)
+}
+
+// Serve maintains the Reticulum node and the owner message queue.
+func (s *Service) Serve(ctx context.Context) error {
+	lock := s.lock
 	var wg sync.WaitGroup
 	if lock != nil {
 		wg.Add(1)
@@ -159,18 +145,11 @@ func (s *Service) Serve(ctx context.Context) error {
 			_ = lock.Run(ctx)
 		}()
 	}
-	if s.api != nil {
-		s.api.SetRatspeakBackend(s)
-	}
 	defer func() {
-		if s.api != nil {
-			s.api.SetRatspeakBackend(nil)
-		}
 		s.opMu.Lock()
 		s.stopLocked()
 		s.opMu.Unlock()
 		wg.Wait()
-		s.deps.setGate(nil)
 	}()
 
 	refresh := time.NewTicker(refreshInterval)
@@ -249,7 +228,10 @@ func (s *Service) startLocked() error {
 		Self: func() pairing.Info {
 			return pairing.Info{DeviceID: s.cfg.MyID().String(), Name: s.deviceName(), SyncAddress: n.SyncAddress()}
 		},
-		AddDevice: func(i pairing.Info) error { return s.addDevice(i.DeviceID, i.Name, i.SyncAddress) },
+		AddDevice: func(i pairing.Info) error {
+			_, err := s.addDevice(i, "")
+			return err
+		},
 	})
 	lis, err := n.ListenPair()
 	if err != nil {
@@ -308,9 +290,7 @@ func (s *Service) setErr(err error) {
 }
 
 func (s *Service) onMessage(m node.Message) {
-	s.mu.Lock()
 	lock := s.lock
-	s.mu.Unlock()
 	if lock == nil {
 		return
 	}
@@ -368,53 +348,53 @@ func (s *Service) removeDevice(deviceID string) error {
 
 // addDevice adds a device reached at a sync address. A new device gets the
 // rat:// address as its only address, with introducer and auto-accept off.
-func (s *Service) addDevice(deviceID, name, syncAddr string) error {
-	id, err := protocol.DeviceIDFromString(deviceID)
+func (s *Service) addDevice(peer pairing.Info, localName string) (api.RatspeakDevice, error) {
+	id, err := protocol.DeviceIDFromString(peer.DeviceID)
 	if err != nil {
-		return err
+		return api.RatspeakDevice{}, err
 	}
 	if id == s.cfg.MyID() {
-		return errors.New("ratspeak: refusing to add this device to itself")
+		return api.RatspeakDevice{}, errors.New("ratspeak: refusing to add this device to itself")
 	}
-	if _, err := ratspeak.ParseDestinationHash(syncAddr); err != nil {
-		return err
+	if _, err := ratspeak.ParseDestinationHash(peer.SyncAddress); err != nil {
+		return api.RatspeakDevice{}, err
 	}
-	addr := ratspeak.SyncURL(syncAddr)
+	addr := ratspeak.SyncURL(peer.SyncAddress)
+	var savedName string
 	w, err := s.cfg.Modify(func(cfg *config.Configuration) {
-		setRatDevice(cfg, id, name, addr)
-	})
-	if err != nil {
-		return err
-	}
-	w.Wait()
-	return s.cfg.Save()
-}
-
-// setRatDevice adds a device reached at addr, or points an existing device
-// at addr. An existing device keeps its settings and non-rat addresses;
-// its old rat:// addresses are replaced.
-func setRatDevice(cfg *config.Configuration, id protocol.DeviceID, name, addr string) {
-	if dev, _, ok := cfg.Device(id); ok {
+		dev, _, exists := cfg.Device(id)
 		addrs := []string{addr}
-		for _, a := range dev.Addresses {
-			if !strings.HasPrefix(a, ratspeak.URLScheme+"://") {
-				addrs = append(addrs, a)
+		if exists {
+			for _, a := range dev.Addresses {
+				if !strings.HasPrefix(a, ratspeak.URLScheme+"://") {
+					addrs = append(addrs, a)
+				}
 			}
+		} else {
+			dev = cfg.Defaults.Device.Copy()
+			dev.DeviceID = id
+			dev.Name = ""
+			dev.Introducer = false
+			dev.AutoAcceptFolders = false
+		}
+		// A local label takes priority over both an existing and an advertised name.
+		if localName != "" {
+			dev.Name = localName
+		} else if dev.Name == "" {
+			dev.Name = peer.Name
 		}
 		dev.Addresses = addrs
-		if dev.Name == "" {
-			dev.Name = name
-		}
+		savedName = dev.Name
 		cfg.SetDevice(dev)
-		return
+	})
+	if err != nil {
+		return api.RatspeakDevice{}, err
 	}
-	dev := cfg.Defaults.Device.Copy()
-	dev.DeviceID = id
-	dev.Name = name
-	dev.Addresses = []string{addr}
-	dev.Introducer = false
-	dev.AutoAcceptFolders = false
-	cfg.SetDevice(dev)
+	w.Wait()
+	if err := s.cfg.Save(); err != nil {
+		return api.RatspeakDevice{}, err
+	}
+	return api.RatspeakDevice{DeviceID: id.String(), Name: savedName, SyncAddress: peer.SyncAddress}, nil
 }
 
 // API backend.
@@ -482,10 +462,7 @@ func (s *Service) SetMode(_ context.Context, enabled bool) error {
 	s.opMu.Lock()
 	defer s.opMu.Unlock()
 	if !enabled {
-		s.mu.Lock()
-		lock, lockErr := s.lock, s.lockErr
-		s.mu.Unlock()
-		if lockErr != nil || (lock != nil && lock.Status().Enabled) {
+		if s.lockErr != nil || s.lock.Status().Enabled {
 			// With the lock on and the node off, nobody could be asked
 			// to approve anything.
 			return fmt.Errorf("%w: the owner lock is on; turn it off first", api.ErrRatspeakForbidden)
@@ -539,10 +516,7 @@ func (s *Service) AddDevice(ctx context.Context, ratspeakID, name, pairingCode s
 	name = ratspeak.CleanName(name)
 
 	if pairingCode == "" {
-		if err := s.addDevice(id.String(), name, syncAddr); err != nil {
-			return api.RatspeakDevice{}, err
-		}
-		return api.RatspeakDevice{DeviceID: id.String(), Name: name, SyncAddress: syncAddr}, nil
+		return s.addDevice(pairing.Info{DeviceID: id.String(), SyncAddress: syncAddr}, name)
 	}
 
 	n, p, err := s.running()
@@ -556,7 +530,7 @@ func (s *Service) AddDevice(ctx context.Context, ratspeakID, name, pairingCode s
 		return api.RatspeakDevice{}, fmt.Errorf("%w: could not reach the other device: %v", api.ErrRatspeakUnavailable, err)
 	}
 	defer conn.Close()
-	peer, err := p.Initiate(ctx, conn, syncAddr, pairingCode, id.String())
+	peer, err := p.Exchange(ctx, conn, syncAddr, pairingCode, id.String())
 	switch {
 	case err == nil:
 	case errors.Is(err, pairing.ErrWrongCode), errors.Is(err, pairing.ErrPeerUnverified), errors.Is(err, pairing.ErrBadCode),
@@ -565,10 +539,12 @@ func (s *Service) AddDevice(ctx context.Context, ratspeakID, name, pairingCode s
 	default:
 		return api.RatspeakDevice{}, err
 	}
-	if name == "" {
-		name = peer.Name
+	dev, err := s.addDevice(peer, name)
+	if err != nil {
+		return api.RatspeakDevice{}, fmt.Errorf("pairing: the other device saved this device, but the local configuration failed: %w", err)
 	}
-	return api.RatspeakDevice{DeviceID: peer.DeviceID, Name: name, SyncAddress: peer.SyncAddress, Paired: true}, nil
+	dev.Paired = true
+	return dev, nil
 }
 
 // SetPairing implements api.RatspeakBackend.
@@ -593,15 +569,12 @@ func (s *Service) SetPairing(open bool) (api.RatspeakPairing, error) {
 
 // SetOwnerLock implements api.RatspeakBackend.
 func (s *Service) SetOwnerLock(enabled bool, ownerAddr string) error {
-	s.mu.Lock()
-	lock, lockErr := s.lock, s.lockErr
-	s.mu.Unlock()
-	if lockErr != nil {
-		return lockErr
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+	if s.lockErr != nil {
+		return s.lockErr
 	}
-	if lock == nil {
-		return fmt.Errorf("%w: not started", api.ErrRatspeakUnavailable)
-	}
+	lock := s.lock
 	if !enabled {
 		if err := lock.Disable(); err != nil {
 			return ownerErr(err)

@@ -6,33 +6,17 @@
 
 package connections
 
-import (
-	"sync/atomic"
-
-	"github.com/syncthing/syncthing/lib/protocol"
-)
+import "github.com/syncthing/syncthing/lib/protocol"
 
 // A DeviceGate decides whether a device that is in the configuration may
 // connect. It is asked for every connection, in either direction and over
 // any transport, after the hello exchange. A non-nil error closes the
-// connection. It must not block.
+// connection. A nil gate allows all configured devices.
 type DeviceGate func(id protocol.DeviceID, name string) error
 
-var deviceGate atomic.Pointer[DeviceGate]
-
-// SetDeviceGate sets the gate, or removes it when g is nil. Without a gate
-// every configured device may connect, as in stock Syncthing.
-func SetDeviceGate(g DeviceGate) {
+func (g DeviceGate) check(id protocol.DeviceID, name string) error {
 	if g == nil {
-		deviceGate.Store(nil)
-		return
+		return nil
 	}
-	deviceGate.Store(&g)
-}
-
-func checkDeviceGate(id protocol.DeviceID, name string) error {
-	if g := deviceGate.Load(); g != nil {
-		return (*g)(id, name)
-	}
-	return nil
+	return g(id, name)
 }

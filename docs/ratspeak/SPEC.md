@@ -100,7 +100,9 @@ Three ways, all ending in an ordinary Syncthing device entry:
 3. **With a pairing code.** As 2, plus the code the other device is showing.
    Both devices add each other in one step.
 
-Devices added on the Ratspeak page have introducer and auto-accept off.
+New devices added on the Ratspeak page have introducer and auto-accept off.
+An explicit local name takes priority. With the name left blank, an existing
+label is preserved. A new paired device uses the name its peer advertises.
 
 ## Code pairing
 
@@ -130,7 +132,12 @@ sealed {device ID, name, sync address} ─▶
                   ◀───────────────  done
 ```
 
-Confirmations are HMAC-SHA256 over the session key; device details are sealed
+The responder sends `done` (type 4, empty payload) after saving the device.
+A failed save returns type 19. A missing acknowledgement leaves the remote
+outcome uncertain. The initiator waits for `done` before saving locally and
+reports success only after the local save also succeeds.
+
+Confirmations are HMAC-SHA256 over the session key. Device details are sealed
 with AES-256-GCM under keys derived from it.
 
 The alphabet is `123456789ABCDEFGHJKMNPQRSTUVWXYZ` (no I, L, O or 0), the same
@@ -141,7 +148,9 @@ as Ratspeak Agent.
 With the lock on, the device has one owner: a Ratspeak address, typically the
 messenger identity on the owner's phone. A device in the configuration that
 the owner has not approved cannot connect, whatever way it was added and over
-whatever transport.
+whatever transport. The connection service receives its gate at construction,
+before any listener or dialer starts. The same gate remains active while the
+Reticulum node restarts.
 
 ### Turning it on
 
@@ -158,8 +167,8 @@ Devices already in the configuration when the lock is turned on stay approved.
 
 1. A device is added (any of the three ways) and tries to connect. The
    connection is closed after the hello exchange.
-2. The locked device sends the owner a Ratspeak message:
-   `Laptop wants to add Phone (ABCDEFG). Reply K7Q 2M9 to approve.`
+2. The locked device sends the owner the peer name, short device ID and
+   approval code over LXMF.
 3. The owner replies with the code. The device is approved and connects on its
    next attempt.
 
@@ -192,6 +201,21 @@ Sent as Ratspeak messages to the device's message address.
   requests wait at a time; a request is valid for 24 hours; a revoked device
   is not asked about again for 24 hours; outgoing messages are paced.
 - If the lock's state file cannot be read, all connections are held.
+- Claims, approvals, revocations and unlocks take effect after the owner
+  state is saved. A failed write keeps the prior policy and sets
+  `owner.error`. Removal from Syncthing follows a saved revocation.
+
+### Request delivery
+
+The device sends single-packet LXMF requests without network storage.
+A failed submission is retried after one minute. The `sent` flag records
+local submission. Delivery to the owner's app remains unconfirmed until
+the owner responds.
+
+A pending request gets up to three reminders with the same code. The
+delays after successive successful submissions are five minutes, one hour
+and six hours. The schedule survives restarts. Approval, revocation, unlock
+or the original 24-hour expiry ends reminders.
 
 ### What it does not cover
 
@@ -201,8 +225,6 @@ Sent as Ratspeak messages to the device's message address.
 - Each locked device asks its owner separately, and `/revoke` applies to the
   device it is sent to. Sharing one approval across devices is not built yet.
 - One owner per device.
-- Requests are sent as single-packet messages and are not stored by the
-  network. If the owner is out of reach, the device retries every minute.
 
 ## REST API
 
@@ -212,12 +234,13 @@ All under `/rest/ratspeak/`, with Syncthing's usual authentication.
 |---|---|---|---|
 | GET | `status` | | Mode, addresses, Ratspeak ID, pairing and owner lock state |
 | POST | `mode` | `{"enabled": bool}` | Status |
-| POST | `device` | `{"id": "<Ratspeak ID>", "name": "...", "code": "..."}` | The added device; `paired` is true when a code was used |
+| POST | `device` | `{"id": "<Ratspeak ID>", "name": "...", "code": "..."}` | The stored name and address. `paired` requires both saves to succeed |
 | POST | `pairing` | `{"open": bool}` | Pairing state with the code |
 | POST | `owner` | `{"enabled": bool, "owner": "<address>"}` | Status |
 
 Errors: 400 for bad input or a wrong code, 403 when only the owner may do it,
-503 when Ratspeak mode is off or Core is not reachable.
+503 when the requested operation needs an unavailable node, and 500 for a
+failed configuration write or missing pairing confirmation.
 
 ## Files
 
@@ -252,8 +275,10 @@ Next to `config.xml`:
 
 - The `rat://` transport has been run between three Linux devices over
   Bluetooth and TCP.
-- Code pairing, the owner lock, the service and the REST handlers are covered
-  by unit tests. They have not yet been run between real devices.
+- Local integration checks use two Linux Syncthing processes, Python Reticulum
+  and signed messages generated with rsLXMF. They cover pairing, claim,
+  approval, a file transfer, revocation and unlock.
+- End-to-end testing with the Android app and stock Core remains pending.
 
 ## Not built yet
 
