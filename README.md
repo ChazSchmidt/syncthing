@@ -15,7 +15,7 @@ It adds:
 - **Owner lock** (optional). A newly added device cannot connect until the
   owner approves it from their own Ratspeak app.
 
-**Status:** Experimental. Linux only.
+**Status:** Experimental. Tested on Linux only.
 
 **Get started:** [runbook](docs/ratspeak/RUNBOOK.md) (install and use),
 [specification](docs/ratspeak/SPEC.md) (design),
